@@ -1,0 +1,367 @@
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import { detectsHumanNeed, hasStaleFinalRenders, isRepeatedPlan, nextStepsBlocker } from "./blockers.js";
+import { runCodexTurn } from "./codex-runner.js";
+import { hashPlan, hashText } from "./hash.js";
+import { notify } from "./notify.js";
+import { parseNextStepsResponse } from "./parse.js";
+import {
+  renderAutoAnswerBlockerPrompt,
+  renderDoneFollowupPrompt,
+  renderExecuteStepsPrompt,
+  renderNextStepsPrompt,
+  renderRepairNextStepsPrompt
+} from "./prompts.js";
+import { isStopRequested, loadRunState, markBlocked, runDir, saveRunState } from "./state.js";
+import { stampElapsed } from "./time.js";
+import type { CodexTurnKind, NextStepsResponse, OpenClawConfig, RunState } from "./types.js";
+
+export interface LoopInput {
+  stateDir: string;
+  run: RunState;
+  config: OpenClawConfig;
+  initialPrompt?: string;
+}
+
+export async function runOpenClawLoop(input: LoopInput): Promise<RunState> {
+  const { stateDir, config } = input;
+  const run = input.run;
+
+  if (run.status !== "running") {
+    return run;
+  }
+
+  if (input.initialPrompt && run.turn === 0) {
+    const initial = await executeCodexTurn(stateDir, run, config, input.initialPrompt, "initial");
+    const blocked = await blockIfCodexTurnFailed(stateDir, run, config, initial.exitCode, initial.stderr, initial.timedOut);
+    if (blocked) {
+      return run;
+    }
+  }
+
+  while (run.status === "running") {
+    if (await stopIfRequested(stateDir, run)) {
+      break;
+    }
+
+    if (await blockIfMaxTurnsReached(stateDir, run, config)) {
+      break;
+    }
+
+    const nextSteps = await askNextSteps(stateDir, run, config);
+    if (!nextSteps) {
+      break;
+    }
+
+    if (nextSteps.status === "done") {
+      run.doneCount += 1;
+      run.emptyDoneCount += 1;
+      await saveRunState(stateDir, run);
+
+      if (run.continueAfterDone) {
+        if (run.emptyDoneCount > run.maxConsecutiveDone) {
+          await blockRun(
+            stateDir,
+            run,
+            config,
+            "no_more_useful_work",
+            `Codex a répondu done ${run.emptyDoneCount} fois sans nouveau travail utile.`,
+            "Lire les derniers rendus et fournir une nouvelle mission si un autre axe doit être exploré."
+          );
+          break;
+        }
+
+        if (await blockIfMaxTurnsReached(stateDir, run, config)) {
+          break;
+        }
+
+        const doneFollowup = await executeCodexTurn(
+          stateDir,
+          run,
+          config,
+          renderDoneFollowupPrompt(run, nextSteps),
+          "done_followup"
+        );
+        const failed = await blockIfCodexTurnFailed(
+          stateDir,
+          run,
+          config,
+          doneFollowup.exitCode,
+          doneFollowup.stderr,
+          doneFollowup.timedOut
+        );
+        if (failed) {
+          break;
+        }
+        if (await stopIfRequested(stateDir, run)) {
+          break;
+        }
+        continue;
+      }
+
+      run.status = "done";
+      run.blocker = null;
+      stampElapsed(run, "done");
+      await saveRunState(stateDir, run);
+      await notify({
+        stateDir,
+        run,
+        config,
+        level: "done",
+        reason: "done",
+        message: "Codex indique que le travail est terminé.",
+        suggestedAction: "Lire le dernier rendu pour vérifier l'état final."
+      });
+      break;
+    }
+
+    run.emptyDoneCount = 0;
+
+    const blocker = nextStepsBlocker(nextSteps);
+    if (blocker) {
+      if (run.autoBlockerResponse) {
+        if (await blockIfMaxTurnsReached(stateDir, run, config)) {
+          break;
+        }
+
+        run.autoBlockerCount += 1;
+        await saveRunState(stateDir, run);
+        const autoPrompt = renderAutoAnswerBlockerPrompt(run, nextSteps, blocker, run.autoBlockerResponse);
+        const autoAnswer = await executeCodexTurn(stateDir, run, config, autoPrompt, "auto_answer_blocker");
+        const failed = await blockIfCodexTurnFailed(stateDir, run, config, autoAnswer.exitCode, autoAnswer.stderr, autoAnswer.timedOut);
+        if (failed) {
+          break;
+        }
+        if (await stopIfRequested(stateDir, run)) {
+          break;
+        }
+        continue;
+      }
+
+      await blockRun(stateDir, run, config, "codex_blocked", blocker, "Répondre à la décision ou au blocage indiqué par Codex.");
+      break;
+    }
+
+    const planHash = hashPlan(nextSteps);
+    run.planHashes.push(planHash);
+    await saveRunState(stateDir, run);
+    if (isRepeatedPlan(run, planHash)) {
+      await blockRun(
+        stateDir,
+        run,
+        config,
+        "repeated_plan",
+        `Le même plan next_steps est revenu plus de ${run.maxRepeatedPlans} fois.`,
+        "Lire les derniers next_steps et relancer avec une instruction plus spécifique."
+      );
+      break;
+    }
+
+    if (await blockIfMaxTurnsReached(stateDir, run, config)) {
+      break;
+    }
+
+    const executePrompt = renderExecuteStepsPrompt(run, nextSteps);
+    const execution = await executeCodexTurn(stateDir, run, config, executePrompt, "execute_steps");
+    const failed = await blockIfCodexTurnFailed(stateDir, run, config, execution.exitCode, execution.stderr, execution.timedOut);
+    if (failed) {
+      break;
+    }
+    if (await stopIfRequested(stateDir, run)) {
+      break;
+    }
+
+    if (detectsHumanNeed(execution.finalMessage)) {
+      if (run.autoBlockerResponse) {
+        continue;
+      }
+
+      await blockRun(
+        stateDir,
+        run,
+        config,
+        "human_need_detected",
+        "Le rendu Codex semble demander une décision humaine, une permission ou un accès.",
+        "Lire le dernier rendu et fournir la décision demandée."
+      );
+      break;
+    }
+
+    if (hasStaleFinalRenders(run)) {
+      await blockRun(
+        stateDir,
+        run,
+        config,
+        "stale_loop",
+        `Les ${run.maxStaleTurns} derniers rendus Codex sont trop similaires.`,
+        "Lire les derniers rendus et relancer avec un prompt plus précis."
+      );
+      break;
+    }
+  }
+
+  return run;
+}
+
+async function askNextSteps(stateDir: string, run: RunState, config: OpenClawConfig): Promise<NextStepsResponse | null> {
+  const firstAttempt = await executeCodexTurn(stateDir, run, config, renderNextStepsPrompt(run), "next_steps");
+  if (await blockIfCodexTurnFailed(stateDir, run, config, firstAttempt.exitCode, firstAttempt.stderr, firstAttempt.timedOut)) {
+    return null;
+  }
+
+  let parsed = parseNextStepsResponse(firstAttempt.finalMessage);
+  if (!parsed.ok) {
+    if (await blockIfMaxTurnsReached(stateDir, run, config)) {
+      return null;
+    }
+
+    const repairPrompt = renderRepairNextStepsPrompt(firstAttempt.finalMessage);
+    const repairAttempt = await executeCodexTurn(stateDir, run, config, repairPrompt, "repair_next_steps");
+    if (await blockIfCodexTurnFailed(stateDir, run, config, repairAttempt.exitCode, repairAttempt.stderr, repairAttempt.timedOut)) {
+      return null;
+    }
+    parsed = parseNextStepsResponse(repairAttempt.finalMessage);
+  }
+
+  if (!parsed.ok || !parsed.data) {
+    await blockRun(
+      stateDir,
+      run,
+      config,
+      "invalid_next_steps_json",
+      parsed.error ?? "Codex n'a pas produit un JSON next_steps valide.",
+      "Lire le dernier rendu et relancer avec une consigne de JSON strict."
+    );
+    return null;
+  }
+
+  const nextStepsPath = path.join(runDir(stateDir, run.id), `turn-${String(run.turn).padStart(3, "0")}-next-steps.json`);
+  await writeFile(nextStepsPath, `${JSON.stringify(parsed.data, null, 2)}\n`, "utf8");
+  return parsed.data;
+}
+
+async function executeCodexTurn(
+  stateDir: string,
+  run: RunState,
+  config: OpenClawConfig,
+  prompt: string,
+  kind: CodexTurnKind
+) {
+  const turn = run.turn + 1;
+  const result = await runCodexTurn({ stateDir, run, config, prompt, turn, kind });
+
+  run.turn = turn;
+  if (!run.codexSessionId && result.sessionId) {
+    run.codexSessionId = result.sessionId;
+  }
+  run.finalRenderHashes.push(hashText(result.finalMessage));
+  if (isStopRequested(stateDir, run.id)) {
+    run.status = "stopped";
+    run.blocker = {
+      reason: "stopped_by_user",
+      message: "Run stopped by user.",
+      suggestedAction: "Resume the run if more work is needed."
+    };
+    stampElapsed(run, "blocked");
+  }
+  await saveRunState(stateDir, run);
+
+  return result;
+}
+
+async function stopIfRequested(stateDir: string, run: RunState): Promise<boolean> {
+  if (!isStopRequested(stateDir, run.id)) {
+    return false;
+  }
+
+  const latest = await loadRunState(stateDir, run.id);
+  Object.assign(run, latest);
+  return run.status === "stopped";
+}
+
+async function blockIfCodexTurnFailed(
+  stateDir: string,
+  run: RunState,
+  config: OpenClawConfig,
+  exitCode: number,
+  stderr: string,
+  timedOut: boolean
+): Promise<boolean> {
+  if (exitCode === 0) {
+    return false;
+  }
+
+  if (timedOut) {
+    await blockRun(
+      stateDir,
+      run,
+      config,
+      "codex_timeout",
+      `Codex a dépassé le timeout de ${run.turnTimeoutMinutes} minute(s).`,
+      "Lire le dernier tour et reprendre avec un scope plus petit."
+    );
+    return true;
+  }
+
+  if (run.source === "attach" && run.turn === 1) {
+    await blockRun(
+      stateDir,
+      run,
+      config,
+      "attach_resume_failed",
+      "Cette session n'est pas reprenable par `codex exec resume`; utilise une session CLI compatible ou relance avec un résumé.",
+      "Vérifier l'identifiant de session ou utiliser `openclaw handoff-prompt` puis `openclaw start --prompt handoff.md`."
+    );
+    return true;
+  }
+
+  await blockRun(
+    stateDir,
+    run,
+    config,
+    "codex_failed",
+    `Codex a terminé avec le code ${exitCode}.${stderr ? ` ${stderr.slice(0, 500)}` : ""}`,
+    "Lire le stderr du dernier tour et corriger la cause avant de reprendre."
+  );
+  return true;
+}
+
+async function blockIfMaxTurnsReached(stateDir: string, run: RunState, config: OpenClawConfig): Promise<boolean> {
+  if (run.maxTurns === null) {
+    return false;
+  }
+
+  if (run.turn < run.maxTurns) {
+    return false;
+  }
+
+  await blockRun(
+    stateDir,
+    run,
+    config,
+    "max_turns_reached",
+    `Le nombre maximum de tours (${run.maxTurns}) est atteint.`,
+    "Lire le dernier rendu et relancer un nouveau run si nécessaire."
+  );
+  return true;
+}
+
+async function blockRun(
+  stateDir: string,
+  run: RunState,
+  config: OpenClawConfig,
+  reason: string,
+  message: string,
+  suggestedAction: string
+): Promise<void> {
+  stampElapsed(run, "blocked");
+  const blocker = {
+    reason,
+    message,
+    suggestedAction,
+    elapsedMs: run.elapsedMs ?? undefined,
+    elapsedHuman: run.elapsedHuman ?? undefined
+  };
+  await markBlocked(stateDir, run, blocker);
+  await notify({ stateDir, run, config, reason, message, suggestedAction });
+}
