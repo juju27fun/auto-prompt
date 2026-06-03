@@ -37,3 +37,17 @@ export function detectsHumanNeed(text: string): boolean {
 
   return patterns.some((pattern) => pattern.test(text));
 }
+
+export function isSystemPermissionBlocker(text: string): boolean {
+  const patterns = [
+    /\bbwrap\b/i,
+    /bubblewrap/i,
+    /sandbox helper failed/i,
+    /failed rtm_newaddr/i,
+    /operation not permitted/i,
+    /(permission|autorisation).{0,80}(syst[eè]me|system|sandbox)/i,
+    /(system|syst[eè]me|sandbox).{0,80}(permission|autorisation)/i
+  ];
+
+  return patterns.some((pattern) => pattern.test(text));
+}

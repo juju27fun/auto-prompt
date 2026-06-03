@@ -83,6 +83,15 @@ export const BlockerSchema = z.object({
 
 export type Blocker = z.infer<typeof BlockerSchema>;
 
+export const PromptRequestSchema = z.object({
+  id: z.string().min(1),
+  prompt: z.string().min(1),
+  requestedAt: z.string(),
+  consumedAt: z.string().nullable().default(null)
+});
+
+export type PromptRequest = z.infer<typeof PromptRequestSchema>;
+
 export const RunStateSchema = z.object({
   id: z.string(),
   source: z.enum(["start", "attach"]).default("start"),
@@ -126,7 +135,8 @@ export type CodexTurnKind =
   | "repair_next_steps"
   | "execute_steps"
   | "auto_answer_blocker"
-  | "done_followup";
+  | "done_followup"
+  | "user_prompt";
 
 export interface CodexTurnResult {
   exitCode: number;

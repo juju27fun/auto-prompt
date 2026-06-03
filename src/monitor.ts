@@ -2,9 +2,12 @@ import http from "node:http";
 import { spawn } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
+import { runOpenClawLoop } from "./loop.js";
 import { elapsedMsSinceRunStart, formatDuration } from "./time.js";
-import { listRunStates, loadRunState, requestStopRun, runDir } from "./state.js";
+import { clearRunOutcome, listRunStates, loadConfig, loadRunState, requestPromptRun, requestStopRun, runDir, saveRunState } from "./state.js";
 import type { RunState } from "./types.js";
+
+const activeMonitorResumes = new Set<string>();
 
 export interface MonitorPayload {
   id: string;
@@ -191,17 +194,45 @@ export function renderMonitorHtml(): string {
       overflow-wrap: anywhere;
       white-space: pre-wrap;
     }
+    .prompt {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid #2b3038;
+    }
+    textarea {
+      width: 100%;
+      box-sizing: border-box;
+      min-height: 96px;
+      resize: vertical;
+      border: 1px solid #303642;
+      border-radius: 8px;
+      background: #10131a;
+      color: #f6f7f9;
+      font: inherit;
+      font-size: 14px;
+      line-height: 1.45;
+      padding: 10px 12px;
+    }
+    .prompt-status {
+      min-height: 18px;
+      margin: 8px 0 0;
+      color: #aab2c0;
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
     .actions {
       margin-top: 18px;
       display: flex;
-      justify-content: flex-end;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
     }
     button {
       appearance: none;
-      border: 1px solid #743239;
+      border: 1px solid #334866;
       border-radius: 8px;
-      background: #3a171b;
-      color: #ffd9dc;
+      background: #182538;
+      color: #dbeaff;
       font: inherit;
       font-size: 14px;
       font-weight: 650;
@@ -209,6 +240,14 @@ export function renderMonitorHtml(): string {
       cursor: pointer;
     }
     button:hover {
+      background: #20324d;
+    }
+    #stop {
+      border-color: #743239;
+      background: #3a171b;
+      color: #ffd9dc;
+    }
+    #stop:hover {
       background: #4c1f24;
     }
     button:disabled {
@@ -240,7 +279,12 @@ export function renderMonitorHtml(): string {
       <p id="live" class="live-body">-</p>
     </section>
     <div id="reason" class="reason" hidden></div>
+    <section class="prompt">
+      <textarea id="prompt" aria-label="Prompt conversation" placeholder="Envoyer un prompt à la conversation"></textarea>
+      <p id="promptStatus" class="prompt-status"></p>
+    </section>
     <div class="actions">
+      <button id="sendPrompt" type="button">Envoyer le prompt</button>
       <button id="stop" type="button">Stopper la session</button>
     </div>
   </main>
@@ -264,6 +308,7 @@ export function renderMonitorHtml(): string {
         document.getElementById('liveTitle').textContent = data.liveTurn ? 'Activité live · turn ' + data.liveTurn : 'Activité live';
         document.getElementById('live').textContent = data.liveActivity || '-';
         document.getElementById('stop').disabled = data.status !== 'running';
+        document.getElementById('sendPrompt').disabled = data.status === 'done' || data.status === 'stopped';
         const reason = document.getElementById('reason');
         reason.hidden = !data.blockerReason && data.status === 'running';
         reason.textContent = data.blockerReason ? data.blockerReason + ': ' + data.blockerMessage : 'Processus arrêté.';
@@ -274,6 +319,35 @@ export function renderMonitorHtml(): string {
         document.getElementById('reason').textContent = error instanceof Error ? error.message : String(error);
       }
     }
+    async function sendPrompt() {
+      const button = document.getElementById('sendPrompt');
+      const textarea = document.getElementById('prompt');
+      const status = document.getElementById('promptStatus');
+      const prompt = textarea.value.trim();
+      if (!prompt) {
+        status.textContent = 'Prompt vide.';
+        return;
+      }
+      button.disabled = true;
+      status.textContent = 'Envoi en cours...';
+      try {
+        const response = await fetch('/api/prompt', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ prompt })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Prompt refused');
+        textarea.value = '';
+        status.textContent = data.resumed ? 'Prompt envoyé, reprise en cours.' : 'Prompt envoyé, il sera traité après le tour courant.';
+      } catch (error) {
+        status.textContent = error instanceof Error ? error.message : String(error);
+      } finally {
+        await refresh();
+        button.disabled = false;
+      }
+    }
+
     async function stopRun() {
       const button = document.getElementById('stop');
       button.disabled = true;
@@ -285,6 +359,7 @@ export function renderMonitorHtml(): string {
         button.textContent = 'Stopper la session';
       }
     }
+    document.getElementById('sendPrompt').addEventListener('click', sendPrompt);
     document.getElementById('stop').addEventListener('click', stopRun);
     refresh();
     setInterval(refresh, 2000);
@@ -308,6 +383,32 @@ export async function startMonitor(input: StartMonitorInput): Promise<http.Serve
         const live = await readLatestActivity(input.stateDir, run.id);
         response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
         response.end(JSON.stringify(runToMonitorPayload(run, new Date(), latest.summary, latest.turn, live.activity, live.turn)));
+        return;
+      }
+
+      if (request.url === "/api/prompt" && request.method === "POST") {
+        const run = await resolveMonitorRun(input.stateDir, input.runId);
+        if (run.status === "done" || run.status === "stopped") {
+          response.writeHead(409, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+          response.end(JSON.stringify({ error: `Cannot prompt a ${run.status} run.` }));
+          return;
+        }
+
+        const body = await readJsonBody(request);
+        const prompt = typeof body.prompt === "string" ? body.prompt : "";
+        if (!prompt.trim()) {
+          response.writeHead(400, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+          response.end(JSON.stringify({ error: "Prompt cannot be empty." }));
+          return;
+        }
+        const promptRequest = await requestPromptRun(input.stateDir, run.id, prompt);
+        const resumed = run.status === "blocked";
+        if (resumed) {
+          await resumeRunFromMonitor(input.stateDir, run.id);
+        }
+
+        response.writeHead(202, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        response.end(JSON.stringify({ status: "accepted", request: promptRequest, resumed }));
         return;
       }
 
@@ -344,6 +445,39 @@ export async function startMonitor(input: StartMonitorInput): Promise<http.Serve
   }
 
   return server;
+}
+
+async function readJsonBody(request: http.IncomingMessage): Promise<Record<string, unknown>> {
+  let raw = "";
+  for await (const chunk of request) {
+    raw += chunk.toString();
+    if (raw.length > 64_000) {
+      throw new Error("Request body too large.");
+    }
+  }
+
+  if (!raw.trim()) {
+    return {};
+  }
+
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+async function resumeRunFromMonitor(stateDir: string, runId: string): Promise<void> {
+  if (activeMonitorResumes.has(runId)) {
+    return;
+  }
+
+  const run = await loadRunState(stateDir, runId);
+  clearRunOutcome(run);
+  await saveRunState(stateDir, run);
+  const config = await loadConfig(stateDir);
+  activeMonitorResumes.add(runId);
+  void runOpenClawLoop({ stateDir, run, config })
+    .catch(() => undefined)
+    .finally(() => {
+      activeMonitorResumes.delete(runId);
+    });
 }
 
 async function readLatestActivity(stateDir: string, runId: string): Promise<{ activity: string; turn: number | null }> {

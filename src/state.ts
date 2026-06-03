@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import YAML from "yaml";
-import { ConfigSchema, RunStateSchema, type Blocker, type OpenClawConfig, type RunState } from "./types.js";
+import { ConfigSchema, PromptRequestSchema, RunStateSchema, type Blocker, type OpenClawConfig, type PromptRequest, type RunState } from "./types.js";
 
 export function resolveStateDir(stateDir: string, cwd = process.cwd()): string {
   return path.resolve(cwd, stateDir);
@@ -22,6 +23,10 @@ export function runStatePath(stateDir: string, runId: string): string {
 
 export function stopRequestPath(stateDir: string, runId: string): string {
   return path.join(runDir(stateDir, runId), "stop-request.json");
+}
+
+export function promptRequestPath(stateDir: string, runId: string, requestId = "pending"): string {
+  return path.join(runDir(stateDir, runId), `prompt-request-${requestId}.json`);
 }
 
 export async function ensureStateDir(stateDir: string): Promise<void> {
@@ -159,6 +164,66 @@ export async function requestStopRun(stateDir: string, runId: string): Promise<R
 
 export function isStopRequested(stateDir: string, runId: string): boolean {
   return existsSync(stopRequestPath(stateDir, runId));
+}
+
+export async function requestPromptRun(stateDir: string, runId: string, prompt: string): Promise<PromptRequest> {
+  const trimmed = prompt.trim();
+  if (!trimmed) {
+    throw new Error("Prompt cannot be empty.");
+  }
+
+  await mkdir(runDir(stateDir, runId), { recursive: true });
+  const now = new Date().toISOString();
+  const request = PromptRequestSchema.parse({
+    id: createPromptRequestId(now),
+    prompt: trimmed,
+    requestedAt: now,
+    consumedAt: null
+  });
+  await writeFile(promptRequestPath(stateDir, runId, request.id), `${JSON.stringify(request, null, 2)}\n`, "utf8");
+  return request;
+}
+
+export async function listPendingPromptRequests(stateDir: string, runId: string): Promise<PromptRequest[]> {
+  const dir = runDir(stateDir, runId);
+  const entries = await readdir(dir).catch(() => []);
+  const requests = await Promise.all(
+    entries
+      .filter((entry) => /^prompt-request-.+\.json$/.test(entry))
+      .map(async (entry) => {
+        try {
+          const raw = await readFile(path.join(dir, entry), "utf8");
+          const parsed = PromptRequestSchema.parse(JSON.parse(raw) as unknown);
+          return parsed.consumedAt ? null : parsed;
+        } catch {
+          return null;
+        }
+      })
+  );
+
+  return requests
+    .filter((request): request is PromptRequest => request !== null)
+    .sort((a, b) => a.requestedAt.localeCompare(b.requestedAt) || a.id.localeCompare(b.id));
+}
+
+export async function consumeNextPromptRequest(stateDir: string, runId: string): Promise<PromptRequest | null> {
+  const [request] = await listPendingPromptRequests(stateDir, runId);
+  if (!request) {
+    return null;
+  }
+
+  const consumed = PromptRequestSchema.parse({ ...request, consumedAt: new Date().toISOString() });
+  const source = promptRequestPath(stateDir, runId, request.id);
+  const target = promptRequestPath(stateDir, runId, `${request.id}-consumed`);
+  await writeFile(source, `${JSON.stringify(consumed, null, 2)}\n`, "utf8");
+  await rename(source, target).catch(async () => {
+    await writeFile(target, `${JSON.stringify(consumed, null, 2)}\n`, "utf8");
+  });
+  return consumed;
+}
+
+function createPromptRequestId(now: string): string {
+  return `${now.replace(/[:.]/g, "-")}-${randomUUID()}`;
 }
 
 export function createRunId(now = new Date()): string {

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runOpenClawLoop } from "../src/loop.js";
-import { createRunState, saveRunState } from "../src/state.js";
+import { createRunState, requestPromptRun, saveRunState } from "../src/state.js";
 import { ConfigSchema, type OpenClawConfig } from "../src/types.js";
 
 const SESSION_ID = "11111111-1111-4111-8111-111111111111";
@@ -126,6 +126,43 @@ describe("OpenClaw loop integration", () => {
     expect(autoPrompt).toContain("fais ce qui te semble le plus pertinent");
   });
 
+  it("does not auto-answer system permission blockers", async () => {
+    const harness = await createHarness([
+      "initial render",
+      JSON.stringify({
+        status: "blocked",
+        summary: "sandbox unavailable",
+        next_steps: [],
+        blocking_reason: "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted",
+        human_question: null
+      })
+    ]);
+
+    const run = createRunState({
+      id: "run-system-permission-blocker",
+      target: harness.targetDir,
+      config: harness.config,
+      maxTurns: 8,
+      autoBlockerResponse: "fais ce qui te semble le plus pertinent"
+    });
+    await saveRunState(harness.stateDir, run);
+
+    const finalRun = await runOpenClawLoop({
+      stateDir: harness.stateDir,
+      run,
+      config: harness.config,
+      initialPrompt: "start"
+    });
+
+    expect(finalRun.status).toBe("blocked");
+    expect(finalRun.blocker?.reason).toBe("system_permission_blocked");
+    expect(finalRun.autoBlockerCount).toBe(0);
+    expect(finalRun.turn).toBe(2);
+
+    const fakeState = await readFakeState(harness.fakeStatePath);
+    expect(fakeState.index).toBe(2);
+  });
+
   it("blocks when the same plan repeats too many times", async () => {
     const repeated = nextSteps("continue", "repeat this");
     const harness = await createHarness(["initial render", repeated, "executed one", repeated, "executed two", repeated], {
@@ -161,6 +198,34 @@ describe("OpenClaw loop integration", () => {
     expect(finalRun.status).toBe("blocked");
     expect(finalRun.blocker?.reason).toBe("invalid_next_steps_json");
     expect(finalRun.turn).toBe(3);
+  });
+
+
+  it("consumes a queued user prompt before asking for new next steps", async () => {
+    const harness = await createHarness(["user prompt handled", nextSteps("done", "")]);
+    const run = createRunState({
+      id: "run-queued-prompt",
+      target: harness.targetDir,
+      config: harness.config,
+      maxTurns: 5,
+      source: "attach",
+      codexSessionId: "existing-session"
+    });
+    await saveRunState(harness.stateDir, run);
+    await requestPromptRun(harness.stateDir, run.id, "Focus the next pass on checkout errors");
+
+    const finalRun = await runOpenClawLoop({
+      stateDir: harness.stateDir,
+      run,
+      config: harness.config
+    });
+
+    expect(finalRun.status).toBe("done");
+    expect(finalRun.turn).toBe(2);
+
+    const userPrompt = await readFile(path.join(harness.stateDir, "runs", run.id, "turn-001-prompt.md"), "utf8");
+    expect(userPrompt).toContain("Focus the next pass on checkout errors");
+    expect(userPrompt).toContain("Un message utilisateur vient d'être ajouté");
   });
 
   it("attaches by explicit Codex session and starts with next_steps", async () => {

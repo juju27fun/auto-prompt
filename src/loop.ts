@@ -1,6 +1,12 @@
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
-import { detectsHumanNeed, hasStaleFinalRenders, isRepeatedPlan, nextStepsBlocker } from "./blockers.js";
+import {
+  detectsHumanNeed,
+  hasStaleFinalRenders,
+  isRepeatedPlan,
+  isSystemPermissionBlocker,
+  nextStepsBlocker
+} from "./blockers.js";
 import { runCodexTurn } from "./codex-runner.js";
 import { hashPlan, hashText } from "./hash.js";
 import { notify } from "./notify.js";
@@ -10,9 +16,10 @@ import {
   renderDoneFollowupPrompt,
   renderExecuteStepsPrompt,
   renderNextStepsPrompt,
-  renderRepairNextStepsPrompt
+  renderRepairNextStepsPrompt,
+  renderUserPrompt
 } from "./prompts.js";
-import { isStopRequested, loadRunState, markBlocked, runDir, saveRunState } from "./state.js";
+import { consumeNextPromptRequest, isStopRequested, loadRunState, markBlocked, runDir, saveRunState } from "./state.js";
 import { stampElapsed } from "./time.js";
 import type { CodexTurnKind, NextStepsResponse, OpenClawConfig, RunState } from "./types.js";
 
@@ -44,6 +51,14 @@ export async function runOpenClawLoop(input: LoopInput): Promise<RunState> {
       break;
     }
 
+    const consumedBeforePlanning = await consumePendingUserPrompts(stateDir, run, config);
+    if (run.status !== "running") {
+      break;
+    }
+    if (consumedBeforePlanning) {
+      continue;
+    }
+
     if (await blockIfMaxTurnsReached(stateDir, run, config)) {
       break;
     }
@@ -51,6 +66,14 @@ export async function runOpenClawLoop(input: LoopInput): Promise<RunState> {
     const nextSteps = await askNextSteps(stateDir, run, config);
     if (!nextSteps) {
       break;
+    }
+
+    const consumedAfterPlanning = await consumePendingUserPrompts(stateDir, run, config);
+    if (run.status !== "running") {
+      break;
+    }
+    if (consumedAfterPlanning) {
+      continue;
     }
 
     if (nextSteps.status === "done") {
@@ -119,6 +142,18 @@ export async function runOpenClawLoop(input: LoopInput): Promise<RunState> {
 
     const blocker = nextStepsBlocker(nextSteps);
     if (blocker) {
+      if (isSystemPermissionBlocker(blocker)) {
+        await blockRun(
+          stateDir,
+          run,
+          config,
+          "system_permission_blocked",
+          blocker,
+          "Corriger la permission système ou le sandbox Codex avant de reprendre; l'auto-réponse ne peut pas résoudre ce blocage."
+        );
+        break;
+      }
+
       if (run.autoBlockerResponse) {
         if (await blockIfMaxTurnsReached(stateDir, run, config)) {
           break;
@@ -171,7 +206,27 @@ export async function runOpenClawLoop(input: LoopInput): Promise<RunState> {
       break;
     }
 
+    const consumedAfterExecution = await consumePendingUserPrompts(stateDir, run, config);
+    if (run.status !== "running") {
+      break;
+    }
+    if (consumedAfterExecution) {
+      continue;
+    }
+
     if (detectsHumanNeed(execution.finalMessage)) {
+      if (isSystemPermissionBlocker(execution.finalMessage)) {
+        await blockRun(
+          stateDir,
+          run,
+          config,
+          "system_permission_blocked",
+          "Le rendu Codex indique un blocage de permission système ou de sandbox.",
+          "Corriger la permission système ou le sandbox Codex avant de reprendre; l'auto-réponse ne peut pas résoudre ce blocage."
+        );
+        break;
+      }
+
       if (run.autoBlockerResponse) {
         continue;
       }
@@ -201,6 +256,20 @@ export async function runOpenClawLoop(input: LoopInput): Promise<RunState> {
   }
 
   return run;
+}
+
+async function consumePendingUserPrompts(stateDir: string, run: RunState, config: OpenClawConfig): Promise<boolean> {
+  const request = await consumeNextPromptRequest(stateDir, run.id);
+  if (!request) {
+    return false;
+  }
+
+  const userTurn = await executeCodexTurn(stateDir, run, config, renderUserPrompt(run, request.prompt), "user_prompt");
+  await blockIfCodexTurnFailed(stateDir, run, config, userTurn.exitCode, userTurn.stderr, userTurn.timedOut);
+  if (await stopIfRequested(stateDir, run)) {
+    return false;
+  }
+  return run.status === "running";
 }
 
 async function askNextSteps(stateDir: string, run: RunState, config: OpenClawConfig): Promise<NextStepsResponse | null> {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { renderDoneFollowupPrompt, renderExecuteStepsPrompt, renderNextStepsPrompt } from "../src/prompts.js";
+import { renderDoneFollowupPrompt, renderExecuteStepsPrompt, renderNextStepsPrompt, renderUserPrompt } from "../src/prompts.js";
 import { createRunState } from "../src/state.js";
 import { ConfigSchema } from "../src/types.js";
 
@@ -24,7 +24,8 @@ describe("prompts", () => {
     const rendered = [
       renderNextStepsPrompt(run),
       renderExecuteStepsPrompt(run, nextSteps),
-      renderDoneFollowupPrompt(run, { ...nextSteps, status: "done", next_steps: [] })
+      renderDoneFollowupPrompt(run, { ...nextSteps, status: "done", next_steps: [] }),
+      renderUserPrompt(run, "Focus on checkout")
     ];
 
     for (const prompt of rendered) {

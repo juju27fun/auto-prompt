@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { renderMonitorHtml, runToMonitorPayload, startMonitor } from "../src/monitor.js";
-import { createRunState, runDir, saveRunState, stopRequestPath } from "../src/state.js";
+import { createRunState, listPendingPromptRequests, loadRunState, runDir, saveRunState, stopRequestPath } from "../src/state.js";
 import { ConfigSchema } from "../src/types.js";
 
 describe("monitor", () => {
@@ -13,6 +13,8 @@ describe("monitor", () => {
     expect(html).toContain("minutes écoulées");
     expect(html).toContain("/api/run");
     expect(html).toContain("/api/stop");
+    expect(html).toContain("/api/prompt");
+    expect(html).toContain("Envoyer le prompt");
     expect(html).toContain("Stopper la session");
     expect(html).toContain("Activité live");
     expect(html).toContain("dot red");
@@ -37,6 +39,45 @@ describe("monitor", () => {
     const stopped = runToMonitorPayload(run, new Date("2026-05-03T10:06:00.000Z"));
     expect(stopped.indicator).toBe("red");
     expect(stopped.blockerReason).toBe("codex_failed");
+  });
+
+
+  it("clears a blocked run and starts monitor resume when prompted", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "openclaw-monitor-"));
+    const stateDir = path.join(root, ".openclaw");
+    const config = ConfigSchema.parse({ codex: { command: "node", maxTurns: 2 } });
+    const run = createRunState({ id: "run-monitor-blocked", target: root, config });
+    run.status = "blocked";
+    run.blocker = {
+      reason: "codex_blocked",
+      message: "Need a decision",
+      suggestedAction: "Answer"
+    };
+    await saveRunState(stateDir, run);
+
+    const server = await startMonitor({ stateDir, runId: run.id, host: "127.0.0.1", port: 0 });
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Expected TCP server address");
+      }
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      const response = await fetchJson(`${baseUrl}/api/prompt`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "Use option A" })
+      });
+
+      expect(response.status).toBe("accepted");
+      expect(response.resumed).toBe(true);
+      const updated = await loadRunState(stateDir, run.id);
+      expect(updated.status).toBe("running");
+      expect(updated.blocker).toBeNull();
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
   });
 
   it("serves a lightweight summary and can request stop", async () => {
@@ -77,6 +118,24 @@ describe("monitor", () => {
       expect(beforeStop.liveTurn).toBe(3);
       expect(beforeStop.indicator).toBe("green");
 
+      const promptResponse = await fetchJson(`${baseUrl}/api/prompt`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "Inspecte le flux vendeur avant de continuer" })
+      });
+      expect(promptResponse.status).toBe("accepted");
+      expect(promptResponse.resumed).toBe(false);
+      const pendingPrompts = await listPendingPromptRequests(stateDir, run.id);
+      expect(pendingPrompts.map((request) => request.prompt)).toEqual(["Inspecte le flux vendeur avant de continuer"]);
+
+      const emptyPrompt = await fetchJsonWithStatus(`${baseUrl}/api/prompt`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "  " })
+      });
+      expect(emptyPrompt.statusCode).toBe(400);
+      expect(emptyPrompt.body.error).toContain("Prompt cannot be empty");
+
       const afterStop = await fetchJson(`${baseUrl}/api/stop`, { method: "POST" });
       expect(afterStop.status).toBe("stopped");
       expect(afterStop.indicator).toBe("red");
@@ -94,6 +153,11 @@ describe("monitor", () => {
 async function fetchJson(url: string, init?: RequestInit): Promise<Record<string, unknown>> {
   const response = await fetch(url, init);
   return response.json() as Promise<Record<string, unknown>>;
+}
+
+async function fetchJsonWithStatus(url: string, init?: RequestInit): Promise<{ statusCode: number; body: Record<string, unknown> }> {
+  const response = await fetch(url, init);
+  return { statusCode: response.status, body: (await response.json()) as Record<string, unknown> };
 }
 
 async function fetchJsonFile(filePath: string): Promise<Record<string, unknown>> {

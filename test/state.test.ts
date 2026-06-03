@@ -2,9 +2,9 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { detectsHumanNeed, hasStaleFinalRenders, isRepeatedPlan } from "../src/blockers.js";
+import { detectsHumanNeed, hasStaleFinalRenders, isRepeatedPlan, isSystemPermissionBlocker } from "../src/blockers.js";
 import { ConfigSchema } from "../src/types.js";
-import { createRunState, loadConfig, saveRunState, loadRunState } from "../src/state.js";
+import { consumeNextPromptRequest, createRunState, listPendingPromptRequests, loadConfig, saveRunState, loadRunState, requestPromptRun } from "../src/state.js";
 
 describe("state and config", () => {
   it("loads defaults when config is absent", async () => {
@@ -43,6 +43,26 @@ describe("state and config", () => {
     expect(loaded.continueAfterDone).toBe(false);
     expect(loaded.maxConsecutiveDone).toBe(3);
   });
+
+  it("persists and consumes prompt requests in FIFO order", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "openclaw-state-"));
+    const config = ConfigSchema.parse({});
+    const run = createRunState({ id: "run-prompts", target: dir, config });
+    await saveRunState(dir, run);
+
+    const first = await requestPromptRun(dir, run.id, " first prompt ");
+    const second = await requestPromptRun(dir, run.id, "second prompt");
+
+    const pending = await listPendingPromptRequests(dir, run.id);
+    expect(pending.map((request) => request.prompt)).toEqual(["first prompt", "second prompt"]);
+
+    const consumed = await consumeNextPromptRequest(dir, run.id);
+    expect(consumed?.id).toBe(first.id);
+    expect(consumed?.consumedAt).toEqual(expect.any(String));
+
+    const remaining = await listPendingPromptRequests(dir, run.id);
+    expect(remaining.map((request) => request.id)).toEqual([second.id]);
+  });
 });
 
 describe("blocker detection", () => {
@@ -65,5 +85,11 @@ describe("blocker detection", () => {
   it("detects explicit human needs", () => {
     expect(detectsHumanNeed("I cannot continue without a human decision about credentials.")).toBe(true);
     expect(detectsHumanNeed("All files were updated successfully.")).toBe(false);
+  });
+
+  it("detects system permission blockers that auto-answer cannot resolve", () => {
+    expect(isSystemPermissionBlocker("bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted")).toBe(true);
+    expect(isSystemPermissionBlocker("fs sandbox helper failed with status exit status: 1")).toBe(true);
+    expect(isSystemPermissionBlocker("Which implementation option should I choose?")).toBe(false);
   });
 });

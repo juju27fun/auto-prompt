@@ -154,3 +154,28 @@ Consigne:
 
 Réponds brièvement avec l'axe que tu vas explorer ou la raison concrète pour laquelle aucun travail local utile ne reste.`;
 }
+
+export function renderUserPrompt(run: RunState, prompt: string): string {
+  return `Un message utilisateur vient d'être ajouté à la conversation.
+
+Mission globale:
+${missionText(run)}
+
+Politique d'autonomie:
+${autonomyPolicyText(run)}
+
+Message utilisateur:
+${prompt}
+
+Consignes:
+- Traite ce message comme une instruction prioritaire dans le contexte courant, tout en restant dans la mission globale.
+- Si le message lève un blocage précédent, reprends le travail utile directement.
+- Si le message demande un changement de direction, adapte le prochain travail en conséquence.
+${gitOpsConstraint(run)}
+
+À la fin, donne un rendu court:
+- comment le message a été pris en compte;
+- actions exécutées;
+- résultats;
+- blocages éventuels.`;
+}
