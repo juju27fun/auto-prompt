@@ -14,12 +14,14 @@ import {
   listRunStates,
   loadConfig,
   loadRunState,
+  requestPromptRun,
   requestStopRun,
   resolveStateDir,
   saveRunState,
-  clearRunOutcome
+  clearRunOutcome,
+  resolveRunPermissions
 } from "./state.js";
-import type { OpenClawConfig, RunState } from "./types.js";
+import type { GyrolyAuditContext, GyrolyAuditMode, GyrolySeverity, OpenClawConfig, RunPermissions, RunState } from "./types.js";
 
 export async function main(argv = process.argv): Promise<void> {
   const program = new Command();
@@ -41,8 +43,21 @@ export async function main(argv = process.argv): Promise<void> {
     .option("--continue-after-done", "Treat done as a transition and ask for the next useful axis")
     .option("--allow-browser", "Run Codex with danger-full-access for browser automation")
     .option("--allow-git-ops", "Allow Codex to commit, push, merge, and run Git workflow commands")
+    .option("--allow-push", "Allow push, merge, run fix push, and run merge")
+    .option("--deny-push", "Disallow push, merge, run fix push, and run merge")
+    .option("--allow-deploy-wait", "Allow deployment wait commands")
+    .option("--deny-deploy-wait", "Disallow deployment wait commands")
+    .option("--allow-compact", "Allow /compact")
+    .option("--deny-compact", "Disallow /compact")
     .option("--autonomy-policy <text-or-file>", "Autonomy policy text or path to a policy file")
     .option("--auto-answer-blockers <text>", "Automatically answer blocking Codex questions with this text")
+    .option("--gyroly-mode <audit|writeup|fix|verify>", "Gyroly production audit mode")
+    .option("--gyroly-audit-dir <path>", "Gyroly audit folder", "docs/audit/production-2026-05-30")
+    .option("--gyroly-checkpoint <id>", "Gyroly audit checkpoint, for example C1")
+    .option("--gyroly-active-finding <id>", "Gyroly active finding for fix mode")
+    .option("--gyroly-fix-severity-threshold <severity>", "Minimum Gyroly severity to fix: Critique, Grave, Moyen, or Faible", parseGyrolySeverity)
+    .option("--deploy-sha <sha>", "Expected deployed SHA for Gyroly verify mode")
+    .option("--deploy-timeout-sec <seconds>", "Deploy wait timeout in seconds", parseInteger)
     .option("--state-dir <path>", "OpenClaw state directory", ".openclaw")
     .action(async (options: {
       target: string;
@@ -55,8 +70,21 @@ export async function main(argv = process.argv): Promise<void> {
       continueAfterDone?: boolean;
       allowBrowser?: boolean;
       allowGitOps?: boolean;
+      allowPush?: boolean;
+      denyPush?: boolean;
+      allowDeployWait?: boolean;
+      denyDeployWait?: boolean;
+      allowCompact?: boolean;
+      denyCompact?: boolean;
       autonomyPolicy?: string;
       autoAnswerBlockers?: string;
+      gyrolyMode?: string;
+      gyrolyAuditDir?: string;
+      gyrolyCheckpoint?: string;
+      gyrolyActiveFinding?: string;
+      gyrolyFixSeverityThreshold?: GyrolySeverity;
+      deploySha?: string;
+      deployTimeoutSec?: number;
       stateDir: string;
     }) => {
       const stateDir = resolveStateDir(options.stateDir);
@@ -67,6 +95,7 @@ export async function main(argv = process.argv): Promise<void> {
       const initialPrompt = await resolvePrompt(options.prompt);
       const mission = options.mission ? await resolvePrompt(options.mission) : initialPrompt;
       const autonomyPolicy = await resolveAutonomyPolicy(options.autonomyPolicy, options.autoAnswerBlockers);
+      const gyrolyAudit = resolveGyrolyAuditOptions(options);
 
       const run = createRunState({
         id: createRunId(),
@@ -77,9 +106,13 @@ export async function main(argv = process.argv): Promise<void> {
         maxRepeatedPlans: options.maxRepeatedPlans,
         maxConsecutiveDone: options.maxConsecutiveDone,
         mission,
+        gyrolyAuditMode: gyrolyAudit.mode,
+        gyrolyAuditContext: gyrolyAudit.context,
+        gyrolyFixSeverityThreshold: options.gyrolyFixSeverityThreshold,
         continueAfterDone: options.continueAfterDone ?? false,
         ...browserOverrides(options.allowBrowser),
         allowGitOps: options.allowGitOps ?? false,
+        permissions: collectPermissionOverrides(options),
         autonomyPolicy,
         autoBlockerResponse: options.autoAnswerBlockers ?? null
       });
@@ -102,8 +135,21 @@ export async function main(argv = process.argv): Promise<void> {
     .option("--continue-after-done", "Treat done as a transition and ask for the next useful axis")
     .option("--allow-browser", "Run Codex with danger-full-access for browser automation")
     .option("--allow-git-ops", "Allow Codex to commit, push, merge, and run Git workflow commands")
+    .option("--allow-push", "Allow push, merge, run fix push, and run merge")
+    .option("--deny-push", "Disallow push, merge, run fix push, and run merge")
+    .option("--allow-deploy-wait", "Allow deployment wait commands")
+    .option("--deny-deploy-wait", "Disallow deployment wait commands")
+    .option("--allow-compact", "Allow /compact")
+    .option("--deny-compact", "Disallow /compact")
     .option("--autonomy-policy <text-or-file>", "Autonomy policy text or path to a policy file")
     .option("--auto-answer-blockers <text>", "Automatically answer blocking Codex questions with this text")
+    .option("--gyroly-mode <audit|writeup|fix|verify>", "Gyroly production audit mode")
+    .option("--gyroly-audit-dir <path>", "Gyroly audit folder", "docs/audit/production-2026-05-30")
+    .option("--gyroly-checkpoint <id>", "Gyroly audit checkpoint, for example C1")
+    .option("--gyroly-active-finding <id>", "Gyroly active finding for fix mode")
+    .option("--gyroly-fix-severity-threshold <severity>", "Minimum Gyroly severity to fix: Critique, Grave, Moyen, or Faible", parseGyrolySeverity)
+    .option("--deploy-sha <sha>", "Expected deployed SHA for Gyroly verify mode")
+    .option("--deploy-timeout-sec <seconds>", "Deploy wait timeout in seconds", parseInteger)
     .option("--state-dir <path>", "OpenClaw state directory", ".openclaw")
     .action(
       async (options: {
@@ -118,8 +164,21 @@ export async function main(argv = process.argv): Promise<void> {
         continueAfterDone?: boolean;
         allowBrowser?: boolean;
         allowGitOps?: boolean;
+        allowPush?: boolean;
+        denyPush?: boolean;
+        allowDeployWait?: boolean;
+        denyDeployWait?: boolean;
+        allowCompact?: boolean;
+        denyCompact?: boolean;
         autonomyPolicy?: string;
         autoAnswerBlockers?: string;
+        gyrolyMode?: string;
+        gyrolyAuditDir?: string;
+        gyrolyCheckpoint?: string;
+        gyrolyActiveFinding?: string;
+        gyrolyFixSeverityThreshold?: GyrolySeverity;
+        deploySha?: string;
+        deployTimeoutSec?: number;
         stateDir: string;
       }) => {
         validateAttachOptions(options);
@@ -132,6 +191,7 @@ export async function main(argv = process.argv): Promise<void> {
         assertTargetExists(target);
         const mission = options.mission ? await resolvePrompt(options.mission) : null;
         const autonomyPolicy = await resolveAutonomyPolicy(options.autonomyPolicy, options.autoAnswerBlockers);
+        const gyrolyAudit = resolveGyrolyAuditOptions(options);
 
         if (options.last) {
           console.warn(
@@ -150,9 +210,13 @@ export async function main(argv = process.argv): Promise<void> {
           source: "attach",
           codexSessionId: options.last ? null : options.codexSession ?? null,
           mission,
+          gyrolyAuditMode: gyrolyAudit.mode,
+          gyrolyAuditContext: gyrolyAudit.context,
+          gyrolyFixSeverityThreshold: options.gyrolyFixSeverityThreshold,
           continueAfterDone: options.continueAfterDone ?? false,
           ...browserOverrides(options.allowBrowser),
           allowGitOps: options.allowGitOps ?? false,
+          permissions: collectPermissionOverrides(options),
           autonomyPolicy,
           autoBlockerResponse: options.autoAnswerBlockers ?? null
         });
@@ -174,8 +238,21 @@ export async function main(argv = process.argv): Promise<void> {
     .option("--continue-after-done", "Treat done as a transition and ask for the next useful axis")
     .option("--allow-browser", "Run Codex with danger-full-access for browser automation")
     .option("--allow-git-ops", "Allow Codex to commit, push, merge, and run Git workflow commands")
+    .option("--allow-push", "Allow push, merge, run fix push, and run merge")
+    .option("--deny-push", "Disallow push, merge, run fix push, and run merge")
+    .option("--allow-deploy-wait", "Allow deployment wait commands")
+    .option("--deny-deploy-wait", "Disallow deployment wait commands")
+    .option("--allow-compact", "Allow /compact")
+    .option("--deny-compact", "Disallow /compact")
     .option("--autonomy-policy <text-or-file>", "Replace the autonomy policy with text or a policy file")
     .option("--auto-answer-blockers <text>", "Automatically answer blocking Codex questions with this text")
+    .option("--gyroly-mode <audit|writeup|fix|verify>", "Gyroly production audit mode")
+    .option("--gyroly-audit-dir <path>", "Gyroly audit folder", "docs/audit/production-2026-05-30")
+    .option("--gyroly-checkpoint <id>", "Gyroly audit checkpoint, for example C1")
+    .option("--gyroly-active-finding <id>", "Gyroly active finding for fix mode")
+    .option("--gyroly-fix-severity-threshold <severity>", "Minimum Gyroly severity to fix: Critique, Grave, Moyen, or Faible", parseGyrolySeverity)
+    .option("--deploy-sha <sha>", "Expected deployed SHA for Gyroly verify mode")
+    .option("--deploy-timeout-sec <seconds>", "Deploy wait timeout in seconds", parseInteger)
     .option("--state-dir <path>", "OpenClaw state directory", ".openclaw")
     .action(
       async (
@@ -189,8 +266,21 @@ export async function main(argv = process.argv): Promise<void> {
           continueAfterDone?: boolean;
           allowBrowser?: boolean;
           allowGitOps?: boolean;
+          allowPush?: boolean;
+          denyPush?: boolean;
+          allowDeployWait?: boolean;
+          denyDeployWait?: boolean;
+          allowCompact?: boolean;
+          denyCompact?: boolean;
           autonomyPolicy?: string;
           autoAnswerBlockers?: string;
+          gyrolyMode?: string;
+          gyrolyAuditDir?: string;
+          gyrolyCheckpoint?: string;
+          gyrolyActiveFinding?: string;
+          gyrolyFixSeverityThreshold?: GyrolySeverity;
+          deploySha?: string;
+          deployTimeoutSec?: number;
           stateDir: string;
         }
       ) => {
@@ -230,6 +320,11 @@ export async function main(argv = process.argv): Promise<void> {
       }
       if (options.allowGitOps) {
         run.allowGitOps = true;
+        run.permissions.allowPush = true;
+      }
+      const permissionOverrides = collectPermissionOverrides(options);
+      if (permissionOverrides) {
+        run.permissions = { ...run.permissions, ...permissionOverrides };
       }
       if (options.autonomyPolicy) {
         run.autonomyPolicy = await resolvePrompt(options.autonomyPolicy);
@@ -238,11 +333,83 @@ export async function main(argv = process.argv): Promise<void> {
         run.autoBlockerResponse = options.autoAnswerBlockers;
         run.autonomyPolicy = options.autoAnswerBlockers;
       }
+      if (options.gyrolyFixSeverityThreshold) {
+        run.gyrolyFixSeverityThreshold = options.gyrolyFixSeverityThreshold;
+      }
+      const gyrolyAudit = resolveGyrolyAuditOptions(options, { allowAbsent: true });
+      if (gyrolyAudit.mode) {
+        run.gyrolyAuditMode = gyrolyAudit.mode;
+        run.gyrolyAuditContext = gyrolyAudit.context;
+        run.permissions = resolveRunPermissions(gyrolyAudit.mode, run.allowGitOps, permissionOverrides ?? undefined);
+      }
       await saveRunState(stateDir, run);
       const finalRun = await runOpenClawLoop({ stateDir, run, config });
       printRunSummary(finalRun);
       }
     );
+
+  program
+    .command("gyroly-mode")
+    .argument("<run-id>", "Run id to update")
+    .requiredOption("--mode <audit|writeup|fix|verify>", "Gyroly production audit mode")
+    .option("--audit-dir <path>", "Gyroly audit folder", "docs/audit/production-2026-05-30")
+    .requiredOption("--checkpoint <id>", "Gyroly audit checkpoint")
+    .option("--active-finding <id>", "Gyroly active finding for fix mode")
+    .option("--gyroly-fix-severity-threshold <severity>", "Minimum Gyroly severity to fix: Critique, Grave, Moyen, or Faible", parseGyrolySeverity)
+    .option("--deploy-sha <sha>", "Expected deployed SHA for verify mode")
+    .option("--deploy-timeout-sec <seconds>", "Deploy wait timeout in seconds", parseInteger)
+    .option("--allow-push", "Allow push, merge, run fix push, and run merge")
+    .option("--deny-push", "Disallow push, merge, run fix push, and run merge")
+    .option("--allow-deploy-wait", "Allow deployment wait commands")
+    .option("--deny-deploy-wait", "Disallow deployment wait commands")
+    .option("--allow-compact", "Allow /compact")
+    .option("--deny-compact", "Disallow /compact")
+    .option("--state-dir <path>", "OpenClaw state directory", ".openclaw")
+    .action(async (runId: string, options: {
+      mode: string;
+      auditDir?: string;
+      checkpoint: string;
+      activeFinding?: string;
+      gyrolyFixSeverityThreshold?: GyrolySeverity;
+      deploySha?: string;
+      deployTimeoutSec?: number;
+      allowPush?: boolean;
+      denyPush?: boolean;
+      allowDeployWait?: boolean;
+      denyDeployWait?: boolean;
+      allowCompact?: boolean;
+      denyCompact?: boolean;
+      stateDir: string;
+    }) => {
+      const stateDir = resolveStateDir(options.stateDir);
+      const config = await loadConfig(stateDir);
+      const run = await loadRunState(stateDir, runId);
+      if (run.status === "done" || run.status === "stopped") {
+        throw new Error(`Cannot switch Gyroly mode for a ${run.status} run.`);
+      }
+
+      const gyrolyAudit = resolveGyrolyAuditOptions({
+        gyrolyMode: options.mode,
+        gyrolyAuditDir: options.auditDir,
+        gyrolyCheckpoint: options.checkpoint,
+        gyrolyActiveFinding: options.activeFinding,
+        gyrolyFixSeverityThreshold: options.gyrolyFixSeverityThreshold,
+        deploySha: options.deploySha,
+        deployTimeoutSec: options.deployTimeoutSec
+      });
+      run.gyrolyAuditMode = gyrolyAudit.mode;
+      run.gyrolyAuditContext = gyrolyAudit.context;
+      run.permissions = resolveRunPermissions(gyrolyAudit.mode, run.allowGitOps, collectPermissionOverrides(options));
+      run.gyrolyFixSeverityThreshold = options.gyrolyFixSeverityThreshold ?? run.gyrolyFixSeverityThreshold;
+      const wasBlocked = run.status === "blocked";
+      if (wasBlocked) {
+        clearRunOutcome(run);
+      }
+      await saveRunState(stateDir, run);
+      await requestPromptRun(stateDir, run.id, renderGyrolyModeSwitchPrompt(run));
+      const finalRun = wasBlocked ? await runOpenClawLoop({ stateDir, run, config }) : run;
+      printRunSummary(finalRun);
+    });
 
   program
     .command("status")
@@ -374,6 +541,135 @@ async function resolveAutonomyPolicy(policy: string | undefined, autoAnswerBlock
   return autoAnswerBlockers ?? null;
 }
 
+
+function collectPermissionOverrides(options: {
+  allowPush?: boolean;
+  denyPush?: boolean;
+  allowDeployWait?: boolean;
+  denyDeployWait?: boolean;
+  allowCompact?: boolean;
+  denyCompact?: boolean;
+}): Partial<RunPermissions> | undefined {
+  const overrides: Partial<RunPermissions> = {};
+  if (options.allowPush && options.denyPush) {
+    throw new Error("Use only one of --allow-push or --deny-push.");
+  }
+  if (options.allowDeployWait && options.denyDeployWait) {
+    throw new Error("Use only one of --allow-deploy-wait or --deny-deploy-wait.");
+  }
+  if (options.allowCompact && options.denyCompact) {
+    throw new Error("Use only one of --allow-compact or --deny-compact.");
+  }
+  if (options.allowPush) overrides.allowPush = true;
+  if (options.denyPush) overrides.allowPush = false;
+  if (options.allowDeployWait) overrides.allowDeployWait = true;
+  if (options.denyDeployWait) overrides.allowDeployWait = false;
+  if (options.allowCompact) overrides.allowCompact = true;
+  if (options.denyCompact) overrides.allowCompact = false;
+  return Object.keys(overrides).length > 0 ? overrides : undefined;
+}
+
+
+function parseGyrolySeverity(value: string): GyrolySeverity {
+  if (value === "Critique" || value === "Grave" || value === "Moyen" || value === "Faible") {
+    return value;
+  }
+  throw new Error(`Expected Gyroly severity Critique, Grave, Moyen or Faible, got: ${value}`);
+}
+
+function resolveGyrolyAuditOptions(
+  options: {
+    gyrolyMode?: string;
+    gyrolyAuditDir?: string;
+    gyrolyCheckpoint?: string;
+    gyrolyActiveFinding?: string;
+    gyrolyFixSeverityThreshold?: GyrolySeverity;
+    deploySha?: string;
+    deployTimeoutSec?: number;
+  },
+  settings: { allowAbsent?: boolean } = {}
+): { mode: GyrolyAuditMode | null; context: GyrolyAuditContext | null } {
+  if (!options.gyrolyMode) {
+    if (settings.allowAbsent) {
+      return { mode: null, context: null };
+    }
+    return { mode: null, context: null };
+  }
+
+  const mode = parseGyrolyAuditMode(options.gyrolyMode);
+  const auditDir = options.gyrolyAuditDir ?? "docs/audit/production-2026-05-30";
+  if (!options.gyrolyCheckpoint) {
+    throw new Error("Gyroly audit mode requires --gyroly-checkpoint <id>.");
+  }
+
+  if (mode === "audit" || mode === "writeup") {
+    return {
+      mode,
+      context: {
+        auditDir,
+        checkpoint: options.gyrolyCheckpoint,
+        activeFinding: options.gyrolyActiveFinding ?? null,
+        deploySha: null,
+        deployTimeoutSec: null
+      }
+    };
+  }
+
+  if (mode === "fix") {
+    if (!options.gyrolyActiveFinding) {
+      throw new Error("Gyroly fix mode requires --gyroly-active-finding <id>.");
+    }
+    return {
+      mode,
+      context: {
+        auditDir,
+        checkpoint: options.gyrolyCheckpoint,
+        activeFinding: options.gyrolyActiveFinding,
+        deploySha: null,
+        deployTimeoutSec: null
+      }
+    };
+  }
+
+  if (!options.deploySha) {
+    throw new Error("Gyroly verify mode requires --deploy-sha <sha>.");
+  }
+  if (!options.deployTimeoutSec) {
+    throw new Error("Gyroly verify mode requires --deploy-timeout-sec <seconds>.");
+  }
+  return {
+    mode,
+    context: {
+      auditDir,
+      checkpoint: options.gyrolyCheckpoint,
+      activeFinding: options.gyrolyActiveFinding ?? null,
+      deploySha: options.deploySha,
+      deployTimeoutSec: options.deployTimeoutSec
+    }
+  };
+}
+
+function parseGyrolyAuditMode(value: string): GyrolyAuditMode {
+  if (value === "audit" || value === "writeup" || value === "fix" || value === "verify") {
+    return value;
+  }
+  throw new Error(`Expected Gyroly mode audit, writeup, fix or verify, got: ${value}`);
+}
+
+function renderGyrolyModeSwitchPrompt(run: RunState): string {
+  if (!run.gyrolyAuditMode || !run.gyrolyAuditContext) {
+    return "Le mode audit Gyroly a été retiré. Reviens à la mission globale courante.";
+  }
+  const context = run.gyrolyAuditContext;
+  return `Le mode audit Gyroly vient de passer à ${run.gyrolyAuditMode}.
+Checkpoint autorisé: ${context.checkpoint}
+Dossier audit: ${context.auditDir}
+Finding actif: ${context.activeFinding ?? "aucun"}
+Commit déploiement attendu: ${context.deploySha ?? "non applicable"}
+Timeout déploiement: ${context.deployTimeoutSec ?? "non applicable"}
+Respecte strictement ce mode avant toute prochaine action.`;
+}
+
 function browserOverrides(allowBrowser: boolean | undefined): {
   codexSandbox?: OpenClawConfig["codex"]["sandbox"];
   codexApprovalPolicy?: OpenClawConfig["codex"]["approvalPolicy"];
@@ -400,6 +696,9 @@ function applyBrowserMode(run: RunState): void {
 
 function printRunSummary(run: RunState): void {
   console.log(`OpenClaw run ${run.id}: ${run.status} after ${run.turn} turn(s)`);
+  if (run.gyrolyAuditMode && run.gyrolyAuditContext) {
+    console.log(`Gyroly mode: ${run.gyrolyAuditMode} checkpoint=${run.gyrolyAuditContext.checkpoint}`);
+  }
   if (run.blocker) {
     console.log(`Blocker: ${run.blocker.reason} - ${run.blocker.message}`);
   }

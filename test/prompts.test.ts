@@ -18,7 +18,8 @@ describe("prompts", () => {
       summary: "next",
       next_steps: [{ id: "step-1", description: "Run tests", reason: "Validate", risk: "low" as const }],
       blocking_reason: null,
-      human_question: null
+      human_question: null,
+      transition_signal: null
     };
 
     const rendered = [
@@ -35,6 +36,33 @@ describe("prompts", () => {
     }
   });
 
+
+  it("renders Gyroly audit context from run state", () => {
+    const config = ConfigSchema.parse({});
+    const run = createRunState({
+      id: "run-gyroly-prompt",
+      target: "/tmp",
+      config,
+      mission: "Audit production Gyroly",
+      gyrolyAuditMode: "verify",
+      gyrolyAuditContext: {
+        auditDir: "docs/audit/current",
+        checkpoint: "C9",
+        activeFinding: "PROD-AUDIT-123",
+        deploySha: "abc1234",
+        deployTimeoutSec: 900
+      }
+    });
+
+    const prompt = renderUserPrompt(run, "Switch to verify");
+
+    expect(prompt).toContain("Mode audit Gyroly: verify");
+    expect(prompt).toContain("Checkpoint autorisé: C9");
+    expect(prompt).toContain("scripts/wait-deploy.sh prod abc1234 900");
+    expect(prompt).toContain("PROD-AUDIT-123");
+    expect(prompt).not.toContain("PROD-AUDIT-001");
+  });
+
   it("allows git workflow commands when git ops are enabled", () => {
     const config = ConfigSchema.parse({});
     const run = createRunState({
@@ -49,7 +77,8 @@ describe("prompts", () => {
       summary: "next",
       next_steps: [{ id: "step-1", description: "Run fix push", reason: "Deploy", risk: "medium" as const }],
       blocking_reason: null,
-      human_question: null
+      human_question: null,
+      transition_signal: null
     };
 
     const nextPrompt = renderNextStepsPrompt(run);

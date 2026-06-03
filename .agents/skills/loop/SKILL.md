@@ -13,6 +13,7 @@ Use this skill when editing `src/loop.ts` or changing the supervisor state machi
 - Ask Codex for `next_steps`.
 - Parse and repair invalid `next_steps` once.
 - Consume pending user prompt requests before planning, after planning, and after execution.
+- Before blocker handling, consume valid Gyroly transition signals: `gyroly_audit_complete` moves `audit` to `writeup`, and `gyroly_writeup_complete` moves `writeup` to `fix`.
 - Block if Codex reports `blocked` or `needs_human_decision`, unless an auto blocker response is configured.
 - Hash the plan and block repeated plans.
 - Execute steps through Codex.
@@ -27,6 +28,8 @@ Use this skill when editing `src/loop.ts` or changing the supervisor state machi
 ## Blocking Rules
 
 - Pending `user_prompt` turns may clear a prior blocker when the monitor resumes a blocked run.
+- Gyroly mode switches queue a `user_prompt`; blocked runs may be cleared and resumed with the new mode context.
+- Gyroly writeup completion reads `classifications.md`, filters findings by `gyrolyFixSeverityThreshold`, builds a severity-sorted fix queue, and sets the first pending finding as active.
 - `codex_timeout`: Codex exceeded `turnTimeoutMinutes`.
 - `attach_resume_failed`: first attach turn could not resume a session.
 - `codex_failed`: Codex exited non-zero.

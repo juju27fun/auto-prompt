@@ -4,8 +4,8 @@ import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { runOpenClawLoop } from "./loop.js";
 import { elapsedMsSinceRunStart, formatDuration } from "./time.js";
-import { clearRunOutcome, listRunStates, loadConfig, loadRunState, requestPromptRun, requestStopRun, runDir, saveRunState } from "./state.js";
-import type { RunState } from "./types.js";
+import { clearRunOutcome, listRunStates, loadConfig, loadRunState, requestPromptRun, requestStopRun, resolveRunPermissions, runDir, saveRunState } from "./state.js";
+import type { GyrolyAuditContext, GyrolyAuditMode, GyrolySeverity, RunPermissions, RunState } from "./types.js";
 
 const activeMonitorResumes = new Set<string>();
 
@@ -26,6 +26,10 @@ export interface MonitorPayload {
   summaryTurn: number | null;
   liveActivity: string;
   liveTurn: number | null;
+  gyrolyAuditMode: GyrolyAuditMode | null;
+  gyrolyAuditContext: GyrolyAuditContext | null;
+  gyrolyFixSeverityThreshold: GyrolySeverity;
+  permissions: RunPermissions;
 }
 
 export interface StartMonitorInput {
@@ -61,7 +65,11 @@ export function runToMonitorPayload(
     summary,
     summaryTurn,
     liveActivity,
-    liveTurn
+    liveTurn,
+    gyrolyAuditMode: run.gyrolyAuditMode,
+    gyrolyAuditContext: run.gyrolyAuditContext,
+    gyrolyFixSeverityThreshold: run.gyrolyFixSeverityThreshold,
+    permissions: run.permissions
   };
 }
 
@@ -87,7 +95,7 @@ export function renderMonitorHtml(): string {
       background: #0f1115;
     }
     main {
-      width: min(520px, calc(100vw - 32px));
+      width: min(760px, calc(100vw - 32px));
       border: 1px solid #2b3038;
       border-radius: 8px;
       padding: 20px;
@@ -194,6 +202,88 @@ export function renderMonitorHtml(): string {
       overflow-wrap: anywhere;
       white-space: pre-wrap;
     }
+    .mode {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid #2b3038;
+    }
+    .section-title {
+      margin: 0 0 10px;
+      color: #aab2c0;
+      font-size: 12px;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+    .workflow-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .severity-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .choice-button {
+      min-height: 40px;
+      padding: 9px 10px;
+      border-color: #394354;
+      background: #111720;
+      color: #dbe4f0;
+      overflow-wrap: anywhere;
+    }
+    .choice-button.active {
+      border-color: #3f8cff;
+      background: #10294a;
+      color: #e3f0ff;
+      box-shadow: inset 0 0 0 1px rgb(63 140 255 / 36%);
+    }
+    .choice-button.severity-critical.active {
+      border-color: #ff5c67;
+      background: #3a151b;
+      color: #ffe1e4;
+    }
+    .choice-button.severity-high.active {
+      border-color: #ff9f43;
+      background: #352414;
+      color: #ffe8c8;
+    }
+    .choice-button.severity-medium.active {
+      border-color: #d6c35d;
+      background: #2d2a15;
+      color: #fff5b8;
+    }
+    .choice-button.severity-low.active {
+      border-color: #58c07a;
+      background: #16331f;
+      color: #dfffea;
+    }
+    .mode-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    input, select {
+      width: 100%;
+      box-sizing: border-box;
+      border: 1px solid #303642;
+      border-radius: 8px;
+      background: #10131a;
+      color: #f6f7f9;
+      font: inherit;
+      font-size: 13px;
+      padding: 9px 10px;
+    }
+    .mode-status {
+      min-height: 18px;
+      margin: 8px 0 0;
+      color: #aab2c0;
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
     .prompt {
       margin-top: 16px;
       padding-top: 14px;
@@ -213,12 +303,65 @@ export function renderMonitorHtml(): string {
       line-height: 1.45;
       padding: 10px 12px;
     }
+    .prompt-controls {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .plan-toggle {
+      min-height: 40px;
+      border-color: #394354;
+      background: #111720;
+      color: #dbe4f0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .plan-toggle.active {
+      border-color: #3f8cff;
+      background: #10294a;
+      color: #e3f0ff;
+    }
     .prompt-status {
       min-height: 18px;
       margin: 8px 0 0;
       color: #aab2c0;
       font-size: 12px;
       overflow-wrap: anywhere;
+    }
+    .permissions {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid #2b3038;
+    }
+    .permissions-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .permission-toggle {
+      min-height: 46px;
+      border-color: #237447;
+      background: #12351f;
+      color: #d7ffe6;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .permission-state {
+      font-size: 11px;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+      color: inherit;
+      opacity: .85;
+    }
+    .permission-toggle.off {
+      border-color: #743239;
+      background: #3a171b;
+      color: #ffd9dc;
     }
     .actions {
       margin-top: 18px;
@@ -254,6 +397,29 @@ export function renderMonitorHtml(): string {
       cursor: default;
       opacity: .55;
     }
+    .visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    @media (max-width: 640px) {
+      .workflow-strip,
+      .severity-strip,
+      .permissions-grid,
+      .mode-row,
+      .prompt-controls {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .timer {
+        font-size: 52px;
+      }
+    }
   </style>
 </head>
 <body>
@@ -269,6 +435,8 @@ export function renderMonitorHtml(): string {
       <dt>Turn</dt><dd id="turn">-</dd>
       <dt>Durée</dt><dd id="elapsed">-</dd>
       <dt>Target</dt><dd id="target">-</dd>
+      <dt>Mode</dt><dd id="gyrolyModeSummary">-</dd>
+      <dt>Seuil</dt><dd id="gyrolySeveritySummary">-</dd>
     </dl>
     <section class="summary">
       <p id="summaryTitle" class="summary-title">Résumé</p>
@@ -279,8 +447,63 @@ export function renderMonitorHtml(): string {
       <p id="live" class="live-body">-</p>
     </section>
     <div id="reason" class="reason" hidden></div>
+    <section class="mode">
+      <p class="section-title">Workflow Gyroly</p>
+      <div class="workflow-strip" aria-label="Mode audit Gyroly">
+        <button class="choice-button mode-choice" type="button" data-mode="audit">Audit</button>
+        <button class="choice-button mode-choice" type="button" data-mode="writeup">Rédaction</button>
+        <button class="choice-button mode-choice" type="button" data-mode="fix">Fix</button>
+        <button class="choice-button mode-choice" type="button" data-mode="verify">Verify</button>
+      </div>
+      <select id="gyrolyMode" class="visually-hidden" aria-label="Mode audit Gyroly">
+        <option value="">Mode Gyroly désactivé</option>
+        <option value="audit">Audit</option>
+        <option value="writeup">Rédaction</option>
+        <option value="fix">Fix</option>
+        <option value="verify">Verify</option>
+      </select>
+      <p class="section-title">Seuil fix</p>
+      <div class="severity-strip" aria-label="Seuil fix Gyroly">
+        <button class="choice-button severity-choice severity-critical" type="button" data-severity="Critique">Critique</button>
+        <button class="choice-button severity-choice severity-high" type="button" data-severity="Grave">Grave</button>
+        <button class="choice-button severity-choice severity-medium" type="button" data-severity="Moyen">Moyen</button>
+        <button class="choice-button severity-choice severity-low" type="button" data-severity="Faible">Faible</button>
+      </div>
+      <select id="gyrolyFixSeverityThreshold" class="visually-hidden" aria-label="Seuil fix Gyroly">
+        <option value="Critique">Critique</option>
+        <option value="Grave">Grave</option>
+        <option value="Moyen">Moyen</option>
+        <option value="Faible">Faible</option>
+      </select>
+      <div class="mode-row">
+        <input id="gyrolyCheckpoint" aria-label="Checkpoint Gyroly" placeholder="Checkpoint, ex: C1">
+        <input id="gyrolyAuditDir" aria-label="Dossier audit Gyroly" placeholder="docs/audit/production-2026-05-30">
+      </div>
+      <div class="mode-row">
+        <input id="gyrolyActiveFinding" aria-label="Finding actif" placeholder="Finding, ex: PROD-AUDIT-001">
+        <button id="setGyrolyMode" type="button">Appliquer le workflow</button>
+      </div>
+      <p id="gyrolyModeStatus" class="mode-status"></p>
+    </section>
+    <section class="permissions" aria-label="Autorisations">
+      <p class="section-title">Autorisations</p>
+      <div class="permissions-grid">
+        <button id="allowPush" class="permission-toggle off" type="button" data-permission="allowPush"><span>Push</span><span class="permission-state">Off</span></button>
+        <button id="allowDeployWait" class="permission-toggle off" type="button" data-permission="allowDeployWait"><span>Wait deploy</span><span class="permission-state">Off</span></button>
+        <button id="allowCompact" class="permission-toggle off" type="button" data-permission="allowCompact"><span>/compact</span><span class="permission-state">Off</span></button>
+      </div>
+    </section>
     <section class="prompt">
       <textarea id="prompt" aria-label="Prompt conversation" placeholder="Envoyer un prompt à la conversation"></textarea>
+      <div class="prompt-controls">
+        <button id="promptPlanMode" class="plan-toggle" type="button" data-enabled="false"><span>Mode plan</span><span class="permission-state">Off</span></button>
+        <select id="reflectionLevel" aria-label="Niveau de réflexion">
+          <option value="standard">Réflexion standard</option>
+          <option value="low">Réflexion basse</option>
+          <option value="medium">Réflexion moyenne</option>
+          <option value="high">Réflexion haute</option>
+        </select>
+      </div>
       <p id="promptStatus" class="prompt-status"></p>
     </section>
     <div class="actions">
@@ -289,11 +512,15 @@ export function renderMonitorHtml(): string {
     </div>
   </main>
   <script>
+    let currentRunStatus = 'running';
+    let workflowDirty = false;
+
     async function refresh() {
       try {
         const response = await fetch('/api/run', { cache: 'no-store' });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || 'Monitor error');
+        currentRunStatus = data.status;
         document.getElementById('dot').className = data.indicator === 'green' ? 'dot' : 'dot red';
         document.getElementById('status').textContent = data.status;
         document.getElementById('timer').textContent = String(data.elapsedMinutes);
@@ -301,6 +528,9 @@ export function renderMonitorHtml(): string {
         document.getElementById('turn').textContent = String(data.turn);
         document.getElementById('elapsed').textContent = data.elapsedHuman;
         document.getElementById('target').textContent = data.target;
+        const gyrolyContext = data.gyrolyAuditContext || {};
+        document.getElementById('gyrolyModeSummary').textContent = data.gyrolyAuditMode ? data.gyrolyAuditMode + ' · ' + (gyrolyContext.checkpoint || '-') : 'désactivé';
+        document.getElementById('gyrolySeveritySummary').textContent = data.gyrolyFixSeverityThreshold || 'Faible';
         document.getElementById('summaryTitle').textContent = data.summaryTurn ? 'Résumé · turn ' + data.summaryTurn : 'Résumé';
         document.getElementById('summary').textContent = data.summary || 'Aucun résumé disponible pour le moment.';
         const liveBlock = document.getElementById('liveBlock');
@@ -309,6 +539,22 @@ export function renderMonitorHtml(): string {
         document.getElementById('live').textContent = data.liveActivity || '-';
         document.getElementById('stop').disabled = data.status !== 'running';
         document.getElementById('sendPrompt').disabled = data.status === 'done' || data.status === 'stopped';
+        document.getElementById('setGyrolyMode').disabled = data.status === 'done' || data.status === 'stopped';
+        if (!workflowDirty) {
+          document.getElementById('gyrolyMode').value = data.gyrolyAuditMode || '';
+          document.getElementById('gyrolyAuditDir').value = gyrolyContext.auditDir || 'docs/audit/production-2026-05-30';
+          document.getElementById('gyrolyCheckpoint').value = gyrolyContext.checkpoint || '';
+          document.getElementById('gyrolyActiveFinding').value = gyrolyContext.activeFinding || '';
+          document.getElementById('gyrolyFixSeverityThreshold').value = data.gyrolyFixSeverityThreshold || 'Faible';
+          updateModeButtons(data.gyrolyAuditMode || '', data.status);
+          updateSeverityButtons(data.gyrolyFixSeverityThreshold || 'Faible', data.status);
+        } else {
+          updateModeButtons(document.getElementById('gyrolyMode').value, data.status);
+          updateSeverityButtons(document.getElementById('gyrolyFixSeverityThreshold').value || 'Faible', data.status);
+        }
+        updatePermissionButton('allowPush', data.permissions && data.permissions.allowPush, data.status);
+        updatePermissionButton('allowDeployWait', data.permissions && data.permissions.allowDeployWait, data.status);
+        updatePermissionButton('allowCompact', data.permissions && data.permissions.allowCompact, data.status);
         const reason = document.getElementById('reason');
         reason.hidden = !data.blockerReason && data.status === 'running';
         reason.textContent = data.blockerReason ? data.blockerReason + ': ' + data.blockerMessage : 'Processus arrêté.';
@@ -319,6 +565,132 @@ export function renderMonitorHtml(): string {
         document.getElementById('reason').textContent = error instanceof Error ? error.message : String(error);
       }
     }
+    function terminalStatus(status) {
+      return status === 'done' || status === 'stopped';
+    }
+
+    function updateModeButtons(activeMode, status) {
+      for (const button of document.querySelectorAll('.mode-choice')) {
+        const active = button.dataset.mode === activeMode;
+        button.classList.toggle('active', active);
+        button.disabled = terminalStatus(status);
+      }
+    }
+
+    function updateSeverityButtons(activeSeverity, status) {
+      for (const button of document.querySelectorAll('.severity-choice')) {
+        const active = button.dataset.severity === activeSeverity;
+        button.classList.toggle('active', active);
+        button.disabled = terminalStatus(status);
+      }
+    }
+
+    function updatePermissionButton(id, enabled, status) {
+      const button = document.getElementById(id);
+      button.dataset.enabled = enabled ? 'true' : 'false';
+      button.className = enabled ? 'permission-toggle' : 'permission-toggle off';
+      const state = button.querySelector('.permission-state');
+      if (state) state.textContent = enabled ? 'On' : 'Off';
+      button.disabled = terminalStatus(status);
+    }
+
+    function markWorkflowDirty() {
+      workflowDirty = true;
+      const status = document.getElementById('gyrolyModeStatus');
+      if (status && !status.textContent) status.textContent = 'Changements non appliqués.';
+    }
+
+    function chooseMode(event) {
+      const mode = event.currentTarget.dataset.mode;
+      document.getElementById('gyrolyMode').value = mode;
+      markWorkflowDirty();
+      updateModeButtons(mode, currentRunStatus);
+    }
+
+    async function chooseSeverity(event) {
+      const severity = event.currentTarget.dataset.severity;
+      document.getElementById('gyrolyFixSeverityThreshold').value = severity;
+      updateSeverityButtons(severity, currentRunStatus);
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        const response = await fetch('/api/gyroly-fix-threshold', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ fixSeverityThreshold: severity })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Severity refused');
+      } finally {
+        await refresh();
+      }
+    }
+
+    async function togglePermission(event) {
+      const button = event.currentTarget;
+      const permission = button.dataset.permission;
+      const enabled = button.dataset.enabled !== 'true';
+      button.disabled = true;
+      try {
+        const response = await fetch('/api/permissions', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ [permission]: enabled })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Permission refused');
+      } finally {
+        await refresh();
+      }
+    }
+
+    async function setGyrolyMode() {
+      const button = document.getElementById('setGyrolyMode');
+      const status = document.getElementById('gyrolyModeStatus');
+      const payload = {
+        mode: document.getElementById('gyrolyMode').value,
+        auditDir: document.getElementById('gyrolyAuditDir').value.trim(),
+        checkpoint: document.getElementById('gyrolyCheckpoint').value.trim(),
+        activeFinding: document.getElementById('gyrolyActiveFinding').value.trim(),
+        fixSeverityThreshold: document.getElementById('gyrolyFixSeverityThreshold').value
+      };
+      if (!payload.mode) {
+        status.textContent = 'Choisis audit, rédaction, fix ou verify.';
+        return;
+      }
+      button.disabled = true;
+      status.textContent = 'Changement en cours...';
+      try {
+        const response = await fetch('/api/gyroly-mode', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Mode refused');
+        workflowDirty = false;
+        if (data.changed === false) {
+          status.textContent = 'Même config, pas de changements.';
+        } else {
+          status.textContent = data.resumed ? 'Workflow appliqué, reprise en cours.' : 'Workflow appliqué.';
+        }
+      } catch (error) {
+        status.textContent = error instanceof Error ? error.message : String(error);
+      } finally {
+        await refresh();
+        button.disabled = false;
+      }
+    }
+
+    function togglePromptPlanMode() {
+      const button = document.getElementById('promptPlanMode');
+      const enabled = button.dataset.enabled !== 'true';
+      button.dataset.enabled = enabled ? 'true' : 'false';
+      button.classList.toggle('active', enabled);
+      const state = button.querySelector('.permission-state');
+      if (state) state.textContent = enabled ? 'On' : 'Off';
+    }
+
     async function sendPrompt() {
       const button = document.getElementById('sendPrompt');
       const textarea = document.getElementById('prompt');
@@ -334,7 +706,11 @@ export function renderMonitorHtml(): string {
         const response = await fetch('/api/prompt', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ prompt })
+          body: JSON.stringify({
+            prompt,
+            planMode: document.getElementById('promptPlanMode').dataset.enabled === 'true',
+            reflectionLevel: document.getElementById('reflectionLevel').value
+          })
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || 'Prompt refused');
@@ -359,6 +735,16 @@ export function renderMonitorHtml(): string {
         button.textContent = 'Stopper la session';
       }
     }
+    document.getElementById('setGyrolyMode').addEventListener('click', setGyrolyMode);
+    for (const input of [document.getElementById('gyrolyCheckpoint'), document.getElementById('gyrolyAuditDir'), document.getElementById('gyrolyActiveFinding')]) {
+      input.addEventListener('input', markWorkflowDirty);
+    }
+    for (const button of document.querySelectorAll('.mode-choice')) button.addEventListener('click', chooseMode);
+    for (const button of document.querySelectorAll('.severity-choice')) button.addEventListener('click', chooseSeverity);
+    document.getElementById('allowPush').addEventListener('click', togglePermission);
+    document.getElementById('allowDeployWait').addEventListener('click', togglePermission);
+    document.getElementById('allowCompact').addEventListener('click', togglePermission);
+    document.getElementById('promptPlanMode').addEventListener('click', togglePromptPlanMode);
     document.getElementById('sendPrompt').addEventListener('click', sendPrompt);
     document.getElementById('stop').addEventListener('click', stopRun);
     refresh();
@@ -386,6 +772,120 @@ export async function startMonitor(input: StartMonitorInput): Promise<http.Serve
         return;
       }
 
+      if (request.url === "/api/gyroly-mode" && request.method === "POST") {
+        const run = await resolveMonitorRun(input.stateDir, input.runId);
+        if (run.status === "done" || run.status === "stopped") {
+          response.writeHead(409, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+          response.end(JSON.stringify({ error: `Cannot switch Gyroly mode for a ${run.status} run.` }));
+          return;
+        }
+
+        const body = await readJsonBody(request);
+        const gyrolyAudit = resolveGyrolyAuditPayload(body, run.gyrolyAuditContext);
+        const nextThreshold = resolveGyrolySeverityPayload(body, run.gyrolyFixSeverityThreshold);
+        const nextPermissions = resolveRunPermissions(gyrolyAudit.mode, run.allowGitOps, undefined);
+        const changed =
+          run.gyrolyAuditMode !== gyrolyAudit.mode ||
+          JSON.stringify(run.gyrolyAuditContext) !== JSON.stringify(gyrolyAudit.context) ||
+          run.gyrolyFixSeverityThreshold !== nextThreshold ||
+          JSON.stringify(run.permissions) !== JSON.stringify(nextPermissions);
+
+        if (!changed) {
+          response.writeHead(202, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+          response.end(JSON.stringify({
+            status: "accepted",
+            changed: false,
+            resumed: false,
+            message: "Même config, pas de changements.",
+            gyrolyAuditMode: run.gyrolyAuditMode,
+            gyrolyAuditContext: run.gyrolyAuditContext,
+            gyrolyFixSeverityThreshold: run.gyrolyFixSeverityThreshold
+          }));
+          return;
+        }
+
+        run.gyrolyAuditMode = gyrolyAudit.mode;
+        run.gyrolyAuditContext = gyrolyAudit.context;
+        run.gyrolyFixSeverityThreshold = nextThreshold;
+        run.permissions = nextPermissions;
+        const resumed = run.status === "blocked";
+        if (resumed) {
+          clearRunOutcome(run);
+        }
+        await saveRunState(input.stateDir, run);
+        await requestPromptRun(input.stateDir, run.id, renderGyrolyModeSwitchPrompt(run));
+        if (resumed) {
+          await resumeRunFromMonitor(input.stateDir, run.id);
+        }
+
+        response.writeHead(202, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        response.end(JSON.stringify({
+          status: "accepted",
+          changed: true,
+          resumed,
+          message: resumed ? "Workflow appliqué, reprise en cours." : "Workflow appliqué.",
+          gyrolyAuditMode: run.gyrolyAuditMode,
+          gyrolyAuditContext: run.gyrolyAuditContext,
+          gyrolyFixSeverityThreshold: run.gyrolyFixSeverityThreshold
+        }));
+        return;
+      }
+
+
+
+      if (request.url === "/api/gyroly-fix-threshold" && request.method === "POST") {
+        const run = await resolveMonitorRun(input.stateDir, input.runId);
+        if (run.status === "done" || run.status === "stopped") {
+          response.writeHead(409, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+          response.end(JSON.stringify({ error: `Cannot change Gyroly fix threshold for a ${run.status} run.` }));
+          return;
+        }
+
+        const body = await readJsonBody(request);
+        run.gyrolyFixSeverityThreshold = resolveGyrolySeverityPayload(body, run.gyrolyFixSeverityThreshold);
+        const resumed = run.status === "blocked";
+        if (resumed) {
+          clearRunOutcome(run);
+        }
+        await saveRunState(input.stateDir, run);
+        await requestPromptRun(input.stateDir, run.id, renderGyrolyThresholdSwitchPrompt(run));
+        if (resumed) {
+          await resumeRunFromMonitor(input.stateDir, run.id);
+        }
+
+        response.writeHead(202, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        response.end(JSON.stringify({ status: "accepted", resumed, gyrolyFixSeverityThreshold: run.gyrolyFixSeverityThreshold }));
+        return;
+      }
+
+      if (request.url === "/api/permissions" && request.method === "POST") {
+        const run = await resolveMonitorRun(input.stateDir, input.runId);
+        if (run.status === "done" || run.status === "stopped") {
+          response.writeHead(409, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+          response.end(JSON.stringify({ error: `Cannot change permissions for a ${run.status} run.` }));
+          return;
+        }
+
+        const body = await readJsonBody(request);
+        run.permissions = resolvePermissionsPayload(body, run.permissions);
+        if (run.permissions.allowPush) {
+          run.allowGitOps = true;
+        }
+        const resumed = run.status === "blocked";
+        if (resumed) {
+          clearRunOutcome(run);
+        }
+        await saveRunState(input.stateDir, run);
+        await requestPromptRun(input.stateDir, run.id, renderPermissionSwitchPrompt(run));
+        if (resumed) {
+          await resumeRunFromMonitor(input.stateDir, run.id);
+        }
+
+        response.writeHead(202, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        response.end(JSON.stringify({ status: "accepted", resumed, permissions: run.permissions }));
+        return;
+      }
+
       if (request.url === "/api/prompt" && request.method === "POST") {
         const run = await resolveMonitorRun(input.stateDir, input.runId);
         if (run.status === "done" || run.status === "stopped") {
@@ -401,7 +901,7 @@ export async function startMonitor(input: StartMonitorInput): Promise<http.Serve
           response.end(JSON.stringify({ error: "Prompt cannot be empty." }));
           return;
         }
-        const promptRequest = await requestPromptRun(input.stateDir, run.id, prompt);
+        const promptRequest = await requestPromptRun(input.stateDir, run.id, renderMonitorPromptRequest(body, prompt));
         const resumed = run.status === "blocked";
         if (resumed) {
           await resumeRunFromMonitor(input.stateDir, run.id);
@@ -445,6 +945,132 @@ export async function startMonitor(input: StartMonitorInput): Promise<http.Serve
   }
 
   return server;
+}
+
+
+function resolveGyrolyAuditPayload(
+  body: Record<string, unknown>,
+  currentContext: GyrolyAuditContext | null
+): { mode: GyrolyAuditMode; context: GyrolyAuditContext } {
+  const modeValue = typeof body.mode === "string" ? body.mode : "";
+  const mode = parseGyrolyAuditMode(modeValue);
+  const auditDir = typeof body.auditDir === "string" && body.auditDir.trim() ? body.auditDir.trim() : "docs/audit/production-2026-05-30";
+  const checkpoint = typeof body.checkpoint === "string" ? body.checkpoint.trim() : "";
+  if (!checkpoint) {
+    throw new Error("Gyroly audit mode requires checkpoint.");
+  }
+
+  const activeFinding = typeof body.activeFinding === "string" && body.activeFinding.trim() ? body.activeFinding.trim() : null;
+  const deploySha = typeof body.deploySha === "string" && body.deploySha.trim() ? body.deploySha.trim() : currentContext?.deploySha ?? null;
+  const deployTimeoutRaw = typeof body.deployTimeoutSec === "string" ? body.deployTimeoutSec.trim() : body.deployTimeoutSec;
+  const parsedDeployTimeoutSec = typeof deployTimeoutRaw === "number" ? deployTimeoutRaw : deployTimeoutRaw ? Number.parseInt(String(deployTimeoutRaw), 10) : null;
+  const deployTimeoutSec = parsedDeployTimeoutSec ?? currentContext?.deployTimeoutSec ?? null;
+
+  if (mode === "audit" || mode === "writeup") {
+    return { mode, context: { auditDir, checkpoint, activeFinding, deploySha: null, deployTimeoutSec: null } };
+  }
+
+  if (mode === "fix") {
+    if (!activeFinding) {
+      throw new Error("Gyroly fix mode requires activeFinding.");
+    }
+    return { mode, context: { auditDir, checkpoint, activeFinding, deploySha: null, deployTimeoutSec: null } };
+  }
+
+  if (!deploySha) {
+    throw new Error("Gyroly verify mode requires deploySha.");
+  }
+  if (!deployTimeoutSec || !Number.isFinite(deployTimeoutSec) || deployTimeoutSec <= 0) {
+    throw new Error("Gyroly verify mode requires a positive deployTimeoutSec.");
+  }
+  return { mode, context: { auditDir, checkpoint, activeFinding, deploySha, deployTimeoutSec } };
+}
+
+function parseGyrolyAuditMode(value: string): GyrolyAuditMode {
+  if (value === "audit" || value === "writeup" || value === "fix" || value === "verify") {
+    return value;
+  }
+  throw new Error(`Expected Gyroly mode audit, writeup, fix or verify, got: ${value}`);
+}
+
+
+
+
+function renderMonitorPromptRequest(body: Record<string, unknown>, prompt: string): string {
+  const planMode = body.planMode === true;
+  const reflectionLevel = parseReflectionLevel(body.reflectionLevel);
+  const lines = [prompt.trim()];
+  if (planMode) {
+    lines.push(
+      "",
+      "Instruction monitor: traite ce prompt en mode plan. Ne modifie pas de fichiers; produis un plan décisionnel clair et attends une instruction explicite avant exécution."
+    );
+  }
+  if (reflectionLevel !== "standard") {
+    lines.push("", `Instruction monitor: niveau de réflexion demandé: ${reflectionLevel}.`);
+  }
+  return lines.join("\n");
+}
+
+function parseReflectionLevel(value: unknown): "standard" | "low" | "medium" | "high" {
+  if (value === "low" || value === "medium" || value === "high") {
+    return value;
+  }
+  return "standard";
+}
+
+function resolveGyrolySeverityPayload(body: Record<string, unknown>, current: GyrolySeverity): GyrolySeverity {
+  const value = typeof body.fixSeverityThreshold === "string" ? body.fixSeverityThreshold : null;
+  if (!value) {
+    return current;
+  }
+  return parseGyrolySeverity(value);
+}
+
+function parseGyrolySeverity(value: string): GyrolySeverity {
+  if (value === "Critique" || value === "Grave" || value === "Moyen" || value === "Faible") {
+    return value;
+  }
+  throw new Error(`Expected Gyroly severity Critique, Grave, Moyen or Faible, got: ${value}`);
+}
+
+function resolvePermissionsPayload(body: Record<string, unknown>, current: RunPermissions): RunPermissions {
+  const next = { ...current };
+  for (const key of ["allowPush", "allowDeployWait", "allowCompact"] as const) {
+    if (typeof body[key] === "boolean") {
+      next[key] = body[key];
+    }
+  }
+  return next;
+}
+
+
+function renderGyrolyThresholdSwitchPrompt(run: RunState): string {
+  return `Le seuil de fix Gyroly vient de passer à ${run.gyrolyFixSeverityThreshold}.
+En mode fix, ne traite que les findings de sévérité au moins égale à ce seuil.`;
+}
+
+function renderPermissionSwitchPrompt(run: RunState): string {
+  return `Les autorisations OpenClaw viennent de changer.
+Push/merge/run fix push/run merge: ${run.permissions.allowPush ? "autorisé" : "interdit"}
+Wait deploy: ${run.permissions.allowDeployWait ? "autorisé" : "interdit"}
+/compact: ${run.permissions.allowCompact ? "autorisé" : "interdit"}
+Respecte strictement ces autorisations avant toute prochaine action.`;
+}
+
+function renderGyrolyModeSwitchPrompt(run: RunState): string {
+  const context = run.gyrolyAuditContext;
+  if (!run.gyrolyAuditMode || !context) {
+    return "Le mode audit Gyroly a été retiré. Reviens à la mission globale courante.";
+  }
+  return `Le mode audit Gyroly vient de passer à ${run.gyrolyAuditMode}.
+Checkpoint autorisé: ${context.checkpoint}
+Dossier audit: ${context.auditDir}
+Finding actif: ${context.activeFinding ?? "aucun"}
+Commit déploiement attendu: ${context.deploySha ?? "non applicable"}
+Timeout déploiement: ${context.deployTimeoutSec ?? "non applicable"}
+Seuil fix: ${run.gyrolyFixSeverityThreshold}
+Respecte strictement ce mode avant toute prochaine action.`;
 }
 
 async function readJsonBody(request: http.IncomingMessage): Promise<Record<string, unknown>> {

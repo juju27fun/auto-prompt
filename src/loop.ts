@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   detectsHumanNeed,
@@ -19,9 +19,9 @@ import {
   renderRepairNextStepsPrompt,
   renderUserPrompt
 } from "./prompts.js";
-import { consumeNextPromptRequest, isStopRequested, loadRunState, markBlocked, runDir, saveRunState } from "./state.js";
+import { applyGyrolyModeDefaults, consumeNextPromptRequest, isStopRequested, loadRunState, markBlocked, runDir, saveRunState, isGyrolySeverityAllowed, sortGyrolyFixQueue } from "./state.js";
 import { stampElapsed } from "./time.js";
-import type { CodexTurnKind, NextStepsResponse, OpenClawConfig, RunState } from "./types.js";
+import type { CodexTurnKind, GyrolyFixQueueItem, NextStepsResponse, OpenClawConfig, RunState } from "./types.js";
 
 export interface LoopInput {
   stateDir: string;
@@ -73,6 +73,10 @@ export async function runOpenClawLoop(input: LoopInput): Promise<RunState> {
       break;
     }
     if (consumedAfterPlanning) {
+      continue;
+    }
+
+    if (await handleGyrolyTransitionSignal(stateDir, run, config, nextSteps)) {
       continue;
     }
 
@@ -256,6 +260,124 @@ export async function runOpenClawLoop(input: LoopInput): Promise<RunState> {
   }
 
   return run;
+}
+
+
+async function handleGyrolyTransitionSignal(
+  stateDir: string,
+  run: RunState,
+  config: OpenClawConfig,
+  nextSteps: NextStepsResponse
+): Promise<boolean> {
+  if (!nextSteps.transition_signal || !run.gyrolyAuditMode || !run.gyrolyAuditContext) {
+    return false;
+  }
+
+  if (nextSteps.transition_signal === "gyroly_audit_complete" && run.gyrolyAuditMode === "audit") {
+    applyGyrolyModeDefaults(run, "writeup");
+    await saveRunState(stateDir, run);
+    await notify({
+      stateDir,
+      run,
+      config,
+      level: "done",
+      reason: "gyroly_audit_complete",
+      message: "Audit Gyroly terminé, passage en phase rédaction.",
+      suggestedAction: "Surveiller la rédaction des documents d'audit."
+    });
+    return true;
+  }
+
+  if (nextSteps.transition_signal === "gyroly_writeup_complete" && run.gyrolyAuditMode === "writeup") {
+    const queue = await loadGyrolyFixQueue(run);
+    run.gyrolyFixQueue = queue;
+    const [firstPending] = queue.filter((item) => item.status !== "done");
+    if (firstPending) {
+      run.gyrolyAuditContext = { ...run.gyrolyAuditContext, activeFinding: firstPending.findingId, deploySha: null, deployTimeoutSec: null };
+    }
+    applyGyrolyModeDefaults(run, "fix");
+    await saveRunState(stateDir, run);
+    await notify({
+      stateDir,
+      run,
+      config,
+      level: "done",
+      reason: "gyroly_writeup_complete",
+      message: `Rédaction Gyroly terminée, passage en phase fix avec ${queue.length} finding(s).`,
+      suggestedAction: "Surveiller l'exécution de la file de fixes."
+    });
+    return true;
+  }
+
+  return false;
+}
+
+async function loadGyrolyFixQueue(run: RunState): Promise<GyrolyFixQueueItem[]> {
+  if (!run.gyrolyAuditContext) {
+    return [];
+  }
+
+  const classificationsPath = path.resolve(run.target, run.gyrolyAuditContext.auditDir, "classifications.md");
+  const raw = await readFile(classificationsPath, "utf8").catch(() => "");
+  const parsed = parseGyrolyClassifications(raw, run.gyrolyAuditContext.checkpoint).filter((item) =>
+    isGyrolySeverityAllowed(item.severity, run.gyrolyFixSeverityThreshold)
+  );
+  if (parsed.length > 0) {
+    return sortGyrolyFixQueue(parsed);
+  }
+
+  if (run.gyrolyAuditContext.activeFinding && isGyrolySeverityAllowed("Grave", run.gyrolyFixSeverityThreshold)) {
+    return [
+      {
+        findingId: run.gyrolyAuditContext.activeFinding,
+        severity: "Grave",
+        checkpoint: run.gyrolyAuditContext.checkpoint,
+        planPath: `fix-plans/${run.gyrolyAuditContext.activeFinding}.md`,
+        status: "pending"
+      }
+    ];
+  }
+
+  return [];
+}
+
+function parseGyrolyClassifications(raw: string, fallbackCheckpoint: string): GyrolyFixQueueItem[] {
+  const severities = new Set(["Critique", "Grave", "Moyen", "Faible"]);
+  const items = new Map<string, GyrolyFixQueueItem>();
+
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.includes("|")) {
+      continue;
+    }
+
+    const cells = trimmed
+      .split("|")
+      .map((cell) => cell.trim())
+      .filter(Boolean);
+    if (cells.length < 2 || cells.some((cell) => /^-+$/.test(cell))) {
+      continue;
+    }
+
+    const severity = cells.find((cell) => severities.has(cell)) as GyrolyFixQueueItem["severity"] | undefined;
+    const findingId = cells.find((cell) => /^[A-Z]+-[A-Z]+-\d+$/i.test(cell) || /AUDIT-\d+/i.test(cell));
+    if (!severity || !findingId) {
+      continue;
+    }
+
+    const statusCell = cells.find((cell) => /^(pending|todo|open|in_progress|done|fixed|closed|résolu|resolu)$/i.test(cell));
+    const status = statusCell && /^(done|fixed|closed|résolu|resolu)$/i.test(statusCell) ? "done" : "pending";
+    const checkpoint = cells.find((cell) => /^C\d+/i.test(cell)) ?? fallbackCheckpoint;
+    items.set(findingId, {
+      findingId,
+      severity,
+      checkpoint,
+      planPath: `fix-plans/${findingId}.md`,
+      status
+    });
+  }
+
+  return [...items.values()];
 }
 
 async function consumePendingUserPrompts(stateDir: string, run: RunState, config: OpenClawConfig): Promise<boolean> {

@@ -175,6 +175,108 @@ describe("CLI attach", () => {
     expect(run.autoBlockerResponse).toBe("fais ce qui te semble le plus pertinent");
   });
 
+
+  it("persists Gyroly fix mode on attach", async () => {
+    const harness = await createCliHarness();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    await main([
+      "node",
+      "openclaw",
+      "attach",
+      "--target",
+      harness.target,
+      "--codex-session",
+      "existing-session",
+      "--gyroly-mode",
+      "fix",
+      "--gyroly-checkpoint",
+      "C9",
+      "--gyroly-active-finding",
+      "PROD-AUDIT-123",
+      "--gyroly-audit-dir",
+      "docs/audit/current",
+      "--gyroly-fix-severity-threshold",
+      "Grave",
+      "--state-dir",
+      harness.stateDir,
+      "--max-turns",
+      "4"
+    ]);
+
+    const runIds = await listRunIds(harness.stateDir);
+    const run = await loadRunState(harness.stateDir, runIds[0]);
+    expect(run.gyrolyAuditMode).toBe("fix");
+    expect(run.gyrolyAuditContext?.checkpoint).toBe("C9");
+    expect(run.gyrolyAuditContext?.activeFinding).toBe("PROD-AUDIT-123");
+    expect(run.gyrolyFixSeverityThreshold).toBe("Grave");
+  });
+
+  it("rejects Gyroly verify mode without deploy inputs", async () => {
+    const harness = await createCliHarness();
+
+    await expect(
+      main([
+        "node",
+        "openclaw",
+        "attach",
+        "--target",
+        harness.target,
+        "--codex-session",
+        "existing-session",
+        "--gyroly-mode",
+        "verify",
+        "--gyroly-checkpoint",
+        "C1",
+        "--state-dir",
+        harness.stateDir
+      ])
+    ).rejects.toThrow("requires --deploy-sha");
+  });
+
+  it("switches a blocked run to Gyroly verify mode", async () => {
+    const harness = await createCliHarness();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const config = await loadConfig(harness.stateDir);
+    const run = createRunState({
+      id: "gyroly-blocked-run",
+      target: harness.target,
+      config,
+      codexSessionId: "existing-session",
+      maxTurns: 4
+    });
+    run.status = "blocked";
+    run.blocker = { reason: "manual", message: "manual", suggestedAction: "switch mode" };
+    await saveRunState(harness.stateDir, run);
+
+    await main([
+      "node",
+      "openclaw",
+      "gyroly-mode",
+      "gyroly-blocked-run",
+      "--mode",
+      "verify",
+      "--checkpoint",
+      "C2",
+      "--deploy-sha",
+      "abc1234",
+      "--deploy-timeout-sec",
+      "900",
+      "--state-dir",
+      harness.stateDir
+    ]);
+
+    const updated = await loadRunState(harness.stateDir, run.id);
+    expect(updated.gyrolyAuditMode).toBe("verify");
+    expect(updated.gyrolyAuditContext?.checkpoint).toBe("C2");
+    expect(updated.gyrolyAuditContext?.deploySha).toBe("abc1234");
+    expect(updated.status).toBe("done");
+
+    const prompt = await readFile(path.join(harness.stateDir, "runs", run.id, "turn-001-prompt.md"), "utf8");
+    expect(prompt).toContain("Le mode audit Gyroly vient de passer à verify");
+    expect(prompt).toContain("abc1234");
+  });
+
   it("persists relaxed loop thresholds on attach", async () => {
     const harness = await createCliHarness();
     vi.spyOn(console, "log").mockImplementation(() => undefined);

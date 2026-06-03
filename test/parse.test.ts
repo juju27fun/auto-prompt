@@ -10,7 +10,8 @@ describe("parseNextStepsResponse", () => {
         summary: "next",
         next_steps: [{ id: "step-1", description: "Edit file", reason: "Fix bug", risk: "low" }],
         blocking_reason: null,
-        human_question: null
+        human_question: null,
+        transition_signal: null
       })
     );
 
@@ -28,7 +29,8 @@ describe("parseNextStepsResponse", () => {
   "summary": "terminé",
   "next_steps": [],
   "blocking_reason": null,
-  "human_question": null
+  "human_question": null,
+  "transition_signal": null
 }
 \`\`\`
 `);
@@ -54,7 +56,8 @@ describe("hash helpers", () => {
       summary: "x",
       next_steps: [{ id: "a", description: "Run Test", reason: "Check", risk: "low" as const }],
       blocking_reason: null,
-      human_question: null
+      human_question: null,
+      transition_signal: null
     };
 
     const variant = {

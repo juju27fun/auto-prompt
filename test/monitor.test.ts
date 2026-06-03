@@ -15,6 +15,20 @@ describe("monitor", () => {
     expect(html).toContain("/api/stop");
     expect(html).toContain("/api/prompt");
     expect(html).toContain("Envoyer le prompt");
+    expect(html).toContain("Mode plan");
+    expect(html).toContain("reflectionLevel");
+    expect(html).not.toContain("gyrolyDeploySha");
+    expect(html).not.toContain("gyrolyDeployTimeout");
+    expect(html).toContain("Appliquer le workflow");
+    expect(html).toContain("Même config, pas de changements");
+    expect(html).toContain('data-mode="audit"');
+    expect(html).toContain('data-mode="writeup"');
+    expect(html).toContain('data-severity="Grave"');
+    expect(html).toContain("/api/gyroly-mode");
+    expect(html).toContain("/api/gyroly-fix-threshold");
+    expect(html).toContain("/api/permissions");
+    expect(html).toContain("allowPush");
+    expect(html).toContain("gyrolyFixSeverityThreshold");
     expect(html).toContain("Stopper la session");
     expect(html).toContain("Activité live");
     expect(html).toContain("dot red");
@@ -39,6 +53,7 @@ describe("monitor", () => {
     const stopped = runToMonitorPayload(run, new Date("2026-05-03T10:06:00.000Z"));
     expect(stopped.indicator).toBe("red");
     expect(stopped.blockerReason).toBe("codex_failed");
+    expect(stopped.permissions).toEqual({ allowPush: false, allowDeployWait: true, allowCompact: true });
   });
 
 
@@ -118,15 +133,94 @@ describe("monitor", () => {
       expect(beforeStop.liveTurn).toBe(3);
       expect(beforeStop.indicator).toBe("green");
 
+      const modeResponse = await fetchJson(`${baseUrl}/api/gyroly-mode`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "fix",
+          auditDir: "docs/audit/current",
+          checkpoint: "C9",
+          activeFinding: "PROD-AUDIT-123",
+          fixSeverityThreshold: "Grave"
+        })
+      });
+      expect(modeResponse.status).toBe("accepted");
+      expect(modeResponse.resumed).toBe(false);
+      expect(modeResponse.changed).toBe(true);
+      expect(modeResponse.gyrolyAuditMode).toBe("fix");
+      expect(modeResponse.gyrolyFixSeverityThreshold).toBe("Grave");
+
+      const afterMode = await fetchJson(`${baseUrl}/api/run`);
+      expect(afterMode.gyrolyAuditMode).toBe("fix");
+      expect(afterMode.gyrolyAuditContext).toMatchObject({ checkpoint: "C9", activeFinding: "PROD-AUDIT-123" });
+      expect(afterMode.gyrolyFixSeverityThreshold).toBe("Grave");
+
+
+      const unchangedMode = await fetchJson(`${baseUrl}/api/gyroly-mode`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          mode: "fix",
+          auditDir: "docs/audit/current",
+          checkpoint: "C9",
+          activeFinding: "PROD-AUDIT-123",
+          fixSeverityThreshold: "Grave"
+        })
+      });
+      expect(unchangedMode.status).toBe("accepted");
+      expect(unchangedMode.changed).toBe(false);
+      expect(unchangedMode.message).toContain("Même config");
+      expect(await listPendingPromptRequests(stateDir, run.id)).toHaveLength(1);
+
+      const thresholdResponse = await fetchJson(`${baseUrl}/api/gyroly-fix-threshold`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ fixSeverityThreshold: "Critique" })
+      });
+      expect(thresholdResponse.status).toBe("accepted");
+      expect(thresholdResponse.gyrolyFixSeverityThreshold).toBe("Critique");
+      const afterThreshold = await fetchJson(`${baseUrl}/api/run`);
+      expect(afterThreshold.gyrolyFixSeverityThreshold).toBe("Critique");
+
+      const invalidVerify = await fetchJsonWithStatus(`${baseUrl}/api/gyroly-mode`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "verify", checkpoint: "C9" })
+      });
+      expect(invalidVerify.statusCode).toBe(500);
+      expect(invalidVerify.body.error).toContain("deploySha");
+
+
+      const permissionResponse = await fetchJson(`${baseUrl}/api/permissions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ allowPush: true, allowDeployWait: false, allowCompact: true })
+      });
+      expect(permissionResponse.status).toBe("accepted");
+      expect(permissionResponse.permissions).toMatchObject({ allowPush: true, allowDeployWait: false, allowCompact: true });
+      const afterPermissions = await fetchJson(`${baseUrl}/api/run`);
+      expect(afterPermissions.permissions).toMatchObject({ allowPush: true, allowDeployWait: false, allowCompact: true });
+
       const promptResponse = await fetchJson(`${baseUrl}/api/prompt`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ prompt: "Inspecte le flux vendeur avant de continuer" })
+        body: JSON.stringify({
+          prompt: "Inspecte le flux vendeur avant de continuer",
+          planMode: true,
+          reflectionLevel: "high"
+        })
       });
       expect(promptResponse.status).toBe("accepted");
       expect(promptResponse.resumed).toBe(false);
       const pendingPrompts = await listPendingPromptRequests(stateDir, run.id);
-      expect(pendingPrompts.map((request) => request.prompt)).toEqual(["Inspecte le flux vendeur avant de continuer"]);
+      expect(pendingPrompts.map((request) => request.prompt)).toEqual([
+        expect.stringContaining("Le mode audit Gyroly vient de passer à fix"),
+        expect.stringContaining("Le seuil de fix Gyroly vient de passer à Critique"),
+        expect.stringContaining("Les autorisations OpenClaw viennent de changer"),
+        expect.stringContaining("Inspecte le flux vendeur avant de continuer"),
+      ]);
+      expect(pendingPrompts.at(-1)?.prompt).toContain("mode plan");
+      expect(pendingPrompts.at(-1)?.prompt).toContain("niveau de réflexion demandé: high");
 
       const emptyPrompt = await fetchJsonWithStatus(`${baseUrl}/api/prompt`, {
         method: "POST",

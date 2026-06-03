@@ -3,7 +3,9 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import YAML from "yaml";
-import { ConfigSchema, PromptRequestSchema, RunStateSchema, type Blocker, type OpenClawConfig, type PromptRequest, type RunState } from "./types.js";
+import { ConfigSchema, PromptRequestSchema, RunStateSchema, type Blocker, type GyrolyAuditContext, type GyrolyAuditMode, type GyrolyFixQueueItem, type OpenClawConfig, type PromptRequest, type RunPermissions, type RunState } from "./types.js";
+
+let promptRequestSequence = 0;
 
 export function resolveStateDir(stateDir: string, cwd = process.cwd()): string {
   return path.resolve(cwd, stateDir);
@@ -44,6 +46,62 @@ export async function loadConfig(stateDir: string): Promise<OpenClawConfig> {
   return ConfigSchema.parse(parsed ?? {});
 }
 
+
+export function defaultRunPermissions(mode: GyrolyAuditMode | null = null): RunPermissions {
+  if (mode === "fix") {
+    return { allowPush: true, allowDeployWait: true, allowCompact: true };
+  }
+  if (mode === "verify") {
+    return { allowPush: false, allowDeployWait: true, allowCompact: true };
+  }
+  if (mode === "audit" || mode === "writeup") {
+    return { allowPush: false, allowDeployWait: false, allowCompact: true };
+  }
+  return { allowPush: false, allowDeployWait: true, allowCompact: true };
+}
+
+export function resolveRunPermissions(
+  mode: GyrolyAuditMode | null,
+  allowGitOps: boolean,
+  overrides: Partial<RunPermissions> | undefined
+): RunPermissions {
+  return {
+    ...defaultRunPermissions(mode),
+    ...(allowGitOps ? { allowPush: true } : {}),
+    ...(overrides ?? {})
+  };
+}
+
+export function applyGyrolyModeDefaults(run: RunState, mode: GyrolyAuditMode): void {
+  run.gyrolyAuditMode = mode;
+  run.permissions = resolveRunPermissions(mode, run.allowGitOps, undefined);
+}
+
+const GYROLY_SEVERITY_RANK = new Map<string, number>([
+  ["Critique", 0],
+  ["Grave", 1],
+  ["Moyen", 2],
+  ["Faible", 3]
+]);
+
+export function gyrolySeverityRank(severity: GyrolyFixQueueItem["severity"]): number {
+  return GYROLY_SEVERITY_RANK.get(severity) ?? 99;
+}
+
+export function isGyrolySeverityAllowed(
+  severity: GyrolyFixQueueItem["severity"],
+  threshold: GyrolyFixQueueItem["severity"]
+): boolean {
+  return gyrolySeverityRank(severity) <= gyrolySeverityRank(threshold);
+}
+
+export function sortGyrolyFixQueue(queue: GyrolyFixQueueItem[]): GyrolyFixQueueItem[] {
+  return [...queue].sort((a, b) => {
+    const severityDiff = gyrolySeverityRank(a.severity) - gyrolySeverityRank(b.severity);
+    return severityDiff || a.checkpoint.localeCompare(b.checkpoint) || a.findingId.localeCompare(b.findingId);
+  });
+}
+
 export function createRunState(input: {
   id: string;
   target: string;
@@ -58,7 +116,12 @@ export function createRunState(input: {
   codexApprovalPolicy?: OpenClawConfig["codex"]["approvalPolicy"] | null;
   browserMode?: boolean;
   allowGitOps?: boolean;
+  permissions?: Partial<RunPermissions>;
   mission?: string | null;
+  gyrolyAuditMode?: GyrolyAuditMode | null;
+  gyrolyAuditContext?: GyrolyAuditContext | null;
+  gyrolyFixSeverityThreshold?: GyrolyFixQueueItem["severity"];
+  gyrolyFixQueue?: GyrolyFixQueueItem[];
   continueAfterDone?: boolean;
   autonomyPolicy?: string | null;
   autoBlockerResponse?: string | null;
@@ -74,7 +137,12 @@ export function createRunState(input: {
     codexApprovalPolicy: input.codexApprovalPolicy ?? null,
     browserMode: input.browserMode ?? false,
     allowGitOps: input.allowGitOps ?? false,
+    permissions: resolveRunPermissions(input.gyrolyAuditMode ?? null, input.allowGitOps ?? false, input.permissions),
     mission: input.mission ?? null,
+    gyrolyAuditMode: input.gyrolyAuditMode ?? null,
+    gyrolyAuditContext: input.gyrolyAuditContext ?? null,
+    gyrolyFixSeverityThreshold: input.gyrolyFixSeverityThreshold ?? "Faible",
+    gyrolyFixQueue: input.gyrolyFixQueue ?? [],
     continueAfterDone: input.continueAfterDone ?? false,
     doneCount: 0,
     emptyDoneCount: 0,
@@ -223,7 +291,8 @@ export async function consumeNextPromptRequest(stateDir: string, runId: string):
 }
 
 function createPromptRequestId(now: string): string {
-  return `${now.replace(/[:.]/g, "-")}-${randomUUID()}`;
+  promptRequestSequence = (promptRequestSequence + 1) % 1_000_000;
+  return `${now.replace(/[:.]/g, "-")}-${String(promptRequestSequence).padStart(6, "0")}-${randomUUID()}`;
 }
 
 export function createRunId(now = new Date()): string {

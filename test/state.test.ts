@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { detectsHumanNeed, hasStaleFinalRenders, isRepeatedPlan, isSystemPermissionBlocker } from "../src/blockers.js";
-import { ConfigSchema } from "../src/types.js";
+import { ConfigSchema, RunStateSchema } from "../src/types.js";
 import { consumeNextPromptRequest, createRunState, listPendingPromptRequests, loadConfig, saveRunState, loadRunState, requestPromptRun } from "../src/state.js";
 
 describe("state and config", () => {
@@ -42,6 +42,98 @@ describe("state and config", () => {
     expect(loaded.status).toBe("stopped");
     expect(loaded.continueAfterDone).toBe(false);
     expect(loaded.maxConsecutiveDone).toBe(3);
+    expect(loaded.gyrolyAuditMode).toBeNull();
+    expect(loaded.gyrolyAuditContext).toBeNull();
+    expect(loaded.permissions).toEqual({ allowPush: false, allowDeployWait: true, allowCompact: true });
+    expect(loaded.gyrolyFixSeverityThreshold).toBe("Faible");
+    expect(loaded.gyrolyFixQueue).toEqual([]);
+  });
+
+
+  it("persists Gyroly audit mode context", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "openclaw-state-"));
+    const config = ConfigSchema.parse({});
+    const run = createRunState({
+      id: "run-gyroly-mode",
+      target: dir,
+      config,
+      gyrolyAuditMode: "fix",
+      gyrolyAuditContext: {
+        auditDir: "docs/audit/current",
+        checkpoint: "C4",
+        activeFinding: "PROD-AUDIT-999",
+        deploySha: null,
+        deployTimeoutSec: null
+      }
+    });
+    await saveRunState(dir, run);
+
+    const loaded = await loadRunState(dir, run.id);
+    expect(loaded.gyrolyAuditMode).toBe("fix");
+    expect(loaded.gyrolyAuditContext?.checkpoint).toBe("C4");
+    expect(loaded.gyrolyAuditContext?.activeFinding).toBe("PROD-AUDIT-999");
+  });
+
+
+  it("uses Gyroly permission defaults by mode", () => {
+    const config = ConfigSchema.parse({});
+
+    expect(createRunState({ id: "audit", target: "/tmp", config, gyrolyAuditMode: "audit" }).permissions).toEqual({
+      allowPush: false,
+      allowDeployWait: false,
+      allowCompact: true
+    });
+    expect(createRunState({ id: "fix", target: "/tmp", config, gyrolyAuditMode: "fix", allowGitOps: true }).permissions).toEqual({
+      allowPush: true,
+      allowDeployWait: true,
+      allowCompact: true
+    });
+    expect(createRunState({ id: "verify", target: "/tmp", config, gyrolyAuditMode: "verify" }).permissions).toEqual({
+      allowPush: false,
+      allowDeployWait: true,
+      allowCompact: true
+    });
+  });
+
+  it("loads older run states with permission and queue defaults", () => {
+    const parsed = RunStateSchema.parse({
+      id: "old-run",
+      source: "start",
+      target: "/tmp",
+      status: "running",
+      codexSessionId: null,
+      browserMode: false,
+      allowGitOps: false,
+      mission: null,
+      gyrolyAuditMode: null,
+      gyrolyAuditContext: null,
+      continueAfterDone: false,
+      doneCount: 0,
+      emptyDoneCount: 0,
+      maxConsecutiveDone: 3,
+      autonomyPolicy: null,
+      autoBlockerResponse: null,
+      autoBlockerCount: 0,
+      attachedAt: null,
+      blockedAt: null,
+      completedAt: null,
+      elapsedMs: null,
+      elapsedHuman: null,
+      turn: 0,
+      startedAt: "2026-05-03T10:00:00.000Z",
+      updatedAt: "2026-05-03T10:00:00.000Z",
+      blocker: null,
+      planHashes: [],
+      finalRenderHashes: [],
+      maxTurns: 20,
+      maxStaleTurns: 3,
+      maxRepeatedPlans: 2,
+      turnTimeoutMinutes: 45
+    });
+
+    expect(parsed.permissions).toEqual({ allowPush: false, allowDeployWait: true, allowCompact: true });
+    expect(parsed.gyrolyFixSeverityThreshold).toBe("Faible");
+    expect(parsed.gyrolyFixQueue).toEqual([]);
   });
 
   it("persists and consumes prompt requests in FIFO order", async () => {

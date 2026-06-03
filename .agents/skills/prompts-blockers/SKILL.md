@@ -24,7 +24,8 @@ Codex must respond with JSON only:
     }
   ],
   "blocking_reason": null,
-  "human_question": null
+  "human_question": null,
+  "transition_signal": null
 }
 ```
 
@@ -41,6 +42,14 @@ Keep this aligned with `NextStepsResponseSchema`.
 - Codex may adapt locally if it finds an equivalent useful and reversible action within mission scope.
 - It must stop and explain if an action becomes impossible or risky under autonomy policy.
 - It must summarize actions, failures, remaining work, commands, and blockers.
+
+## Gyroly Audit Context
+
+- Gyroly `audit`, `writeup`, `fix`, and `verify` modes are prompt policy plus loop transition context, not generic run statuses.
+- Incident details such as checkpoint, active finding, deploy SHA, and audit directory come from `gyrolyAuditContext`.
+- Use the severity taxonomy `Critique`, `Grave`, `Moyen`, `Faible` for Gyroly writeup and fix queues; `gyrolyFixSeverityThreshold=Grave` means only `Critique` and `Grave` are fixed.
+- Fine-grained run permissions control push/merge, deploy wait, and `/compact`; prompts must reflect those explicit permissions.
+- Do not hardcode `PROD-AUDIT-001`, `C1`, or a production audit folder in prompt helpers.
 
 ## user_prompt Prompt
 

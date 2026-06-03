@@ -331,6 +331,76 @@ describe("OpenClaw loop integration", () => {
     expect(notification.reason).toBe("no_more_useful_work");
   });
 
+
+  it("transitions Gyroly audit to writeup on the dedicated signal", async () => {
+    const harness = await createHarness([transitionSteps("gyroly_audit_complete"), nextSteps("done", "")]);
+    const run = createRunState({
+      id: "run-gyroly-audit-transition",
+      target: harness.targetDir,
+      config: harness.config,
+      maxTurns: 5,
+      source: "attach",
+      codexSessionId: "existing-session",
+      gyrolyAuditMode: "audit",
+      gyrolyAuditContext: {
+        auditDir: "docs/audit/current",
+        checkpoint: "C9",
+        activeFinding: null,
+        deploySha: null,
+        deployTimeoutSec: null
+      },
+      gyrolyFixSeverityThreshold: "Grave"
+    });
+    await saveRunState(harness.stateDir, run);
+
+    const finalRun = await runOpenClawLoop({ stateDir: harness.stateDir, run, config: harness.config });
+
+    expect(finalRun.status).toBe("done");
+    expect(finalRun.gyrolyAuditMode).toBe("writeup");
+    expect(finalRun.permissions).toEqual({ allowPush: false, allowDeployWait: false, allowCompact: true });
+  });
+
+  it("transitions Gyroly writeup to a sorted fix queue", async () => {
+    const harness = await createHarness([transitionSteps("gyroly_writeup_complete"), nextSteps("done", "")]);
+    await mkdir(path.join(harness.targetDir, "docs/audit/current"), { recursive: true });
+    await writeFile(
+      path.join(harness.targetDir, "docs/audit/current/classifications.md"),
+      `| Finding | Checkpoint | Sévérité | Statut |
+| --- | --- | --- | --- |
+| PROD-AUDIT-200 | C9 | Moyen | pending |
+| PROD-AUDIT-150 | C9 | Grave | pending |
+| PROD-AUDIT-100 | C9 | Critique | pending |
+`,
+      "utf8"
+    );
+    const run = createRunState({
+      id: "run-gyroly-writeup-transition",
+      target: harness.targetDir,
+      config: harness.config,
+      maxTurns: 5,
+      source: "attach",
+      codexSessionId: "existing-session",
+      gyrolyAuditMode: "writeup",
+      gyrolyAuditContext: {
+        auditDir: "docs/audit/current",
+        checkpoint: "C9",
+        activeFinding: null,
+        deploySha: null,
+        deployTimeoutSec: null
+      },
+      gyrolyFixSeverityThreshold: "Grave"
+    });
+    await saveRunState(harness.stateDir, run);
+
+    const finalRun = await runOpenClawLoop({ stateDir: harness.stateDir, run, config: harness.config });
+
+    expect(finalRun.status).toBe("done");
+    expect(finalRun.gyrolyAuditMode).toBe("fix");
+    expect(finalRun.permissions).toEqual({ allowPush: true, allowDeployWait: true, allowCompact: true });
+    expect(finalRun.gyrolyAuditContext?.activeFinding).toBe("PROD-AUDIT-100");
+    expect(finalRun.gyrolyFixQueue.map((item) => item.findingId)).toEqual(["PROD-AUDIT-100", "PROD-AUDIT-150"]);
+  });
+
   it("passes browser mode sandbox overrides to Codex", async () => {
     const harness = await createHarness([nextSteps("done", "")]);
     const run = createRunState({
@@ -450,6 +520,18 @@ async function readFakeState(fakeStatePath: string): Promise<{ index: number; ar
   return JSON.parse(await readFile(fakeStatePath, "utf8"));
 }
 
+
+function transitionSteps(transitionSignal: "gyroly_audit_complete" | "gyroly_writeup_complete"): string {
+  return JSON.stringify({
+    status: "continue",
+    summary: transitionSignal,
+    next_steps: [],
+    blocking_reason: null,
+    human_question: null,
+    transition_signal: transitionSignal
+  });
+}
+
 function nextSteps(status: "continue" | "done", description: string): string {
   return JSON.stringify({
     status,
@@ -459,7 +541,8 @@ function nextSteps(status: "continue" | "done", description: string): string {
         ? [{ id: "step-1", description, reason: "needed", risk: "low" }]
         : [],
     blocking_reason: null,
-    human_question: null
+    human_question: null,
+    transition_signal: null
   });
 }
 

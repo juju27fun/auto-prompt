@@ -12,7 +12,8 @@ export const NextStepsResponseSchema = z.object({
   summary: z.string(),
   next_steps: z.array(NextStepSchema).default([]),
   blocking_reason: z.string().nullable().default(null),
-  human_question: z.string().nullable().default(null)
+  human_question: z.string().nullable().default(null),
+  transition_signal: z.enum(["gyroly_audit_complete", "gyroly_writeup_complete"]).nullable().default(null)
 });
 
 export type NextStepsResponse = z.infer<typeof NextStepsResponseSchema>;
@@ -92,6 +93,40 @@ export const PromptRequestSchema = z.object({
 
 export type PromptRequest = z.infer<typeof PromptRequestSchema>;
 
+export const GyrolyAuditModeSchema = z.enum(["audit", "writeup", "fix", "verify"]);
+export type GyrolyAuditMode = z.infer<typeof GyrolyAuditModeSchema>;
+
+export const GyrolySeveritySchema = z.enum(["Critique", "Grave", "Moyen", "Faible"]);
+export type GyrolySeverity = z.infer<typeof GyrolySeveritySchema>;
+
+export const GyrolyAuditContextSchema = z.object({
+  auditDir: z.string().min(1),
+  checkpoint: z.string().min(1),
+  activeFinding: z.string().min(1).nullable().default(null),
+  deploySha: z.string().min(1).nullable().default(null),
+  deployTimeoutSec: z.number().int().positive().nullable().default(null)
+});
+
+export type GyrolyAuditContext = z.infer<typeof GyrolyAuditContextSchema>;
+
+export const GyrolyFixQueueItemSchema = z.object({
+  findingId: z.string().min(1),
+  severity: GyrolySeveritySchema,
+  checkpoint: z.string().min(1),
+  planPath: z.string().min(1),
+  status: z.enum(["pending", "in_progress", "done"]).default("pending")
+});
+
+export type GyrolyFixQueueItem = z.infer<typeof GyrolyFixQueueItemSchema>;
+
+export const RunPermissionsSchema = z.object({
+  allowPush: z.boolean().default(false),
+  allowDeployWait: z.boolean().default(true),
+  allowCompact: z.boolean().default(true)
+});
+
+export type RunPermissions = z.infer<typeof RunPermissionsSchema>;
+
 export const RunStateSchema = z.object({
   id: z.string(),
   source: z.enum(["start", "attach"]).default("start"),
@@ -102,7 +137,12 @@ export const RunStateSchema = z.object({
   codexApprovalPolicy: z.enum(["never", "on-request", "untrusted"]).nullable().default(null),
   browserMode: z.boolean().default(false),
   allowGitOps: z.boolean().default(false),
+  permissions: RunPermissionsSchema.default({ allowPush: false, allowDeployWait: true, allowCompact: true }),
   mission: z.string().nullable().default(null),
+  gyrolyAuditMode: GyrolyAuditModeSchema.nullable().default(null),
+  gyrolyAuditContext: GyrolyAuditContextSchema.nullable().default(null),
+  gyrolyFixSeverityThreshold: GyrolySeveritySchema.default("Faible"),
+  gyrolyFixQueue: z.array(GyrolyFixQueueItemSchema).default([]),
   continueAfterDone: z.boolean().default(false),
   doneCount: z.number().int().nonnegative().default(0),
   emptyDoneCount: z.number().int().nonnegative().default(0),
