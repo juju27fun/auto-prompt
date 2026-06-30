@@ -282,11 +282,12 @@ export async function main(argv = process.argv): Promise<void> {
     .option("--host <host>", "Monitor host", "127.0.0.1")
     .option("--port <number>", "Monitor port", parseInteger, 8787)
     .option("--open", "Open the monitor in the default browser")
+    .option("--automation-id <id>", "Codex automation id to show in the monitor")
     .option("--state-dir <path>", "OpenClaw state directory", ".openclaw")
     .action(
       async (
         runId: string | undefined,
-        options: { host: string; port: number; open?: boolean; stateDir: string }
+        options: { host: string; port: number; open?: boolean; automationId?: string; stateDir: string }
       ) => {
         const stateDir = resolveStateDir(options.stateDir);
         await startMonitor({
@@ -294,7 +295,8 @@ export async function main(argv = process.argv): Promise<void> {
           runId,
           host: options.host,
           port: options.port,
-          openBrowser: options.open ?? false
+          openBrowser: options.open ?? false,
+          automationId: options.automationId
         });
       }
     );

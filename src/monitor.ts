@@ -1,10 +1,21 @@
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { elapsedMsSinceRunStart, formatDuration } from "./time.js";
 import { listRunStates, loadRunState, requestStopRun, runDir } from "./state.js";
 import type { RunState } from "./types.js";
+
+export interface SupervisorPayload {
+  id: string;
+  kind: string;
+  name: string;
+  status: string;
+  schedule: string;
+  targetThreadId: string;
+  updatedAt: string | null;
+}
 
 export interface MonitorPayload {
   id: string;
@@ -23,6 +34,7 @@ export interface MonitorPayload {
   summaryTurn: number | null;
   liveActivity: string;
   liveTurn: number | null;
+  supervisor: SupervisorPayload | null;
 }
 
 export interface StartMonitorInput {
@@ -31,6 +43,8 @@ export interface StartMonitorInput {
   host: string;
   port: number;
   openBrowser?: boolean;
+  automationId?: string;
+  automationRoot?: string;
 }
 
 export function runToMonitorPayload(
@@ -39,7 +53,8 @@ export function runToMonitorPayload(
   summary = "",
   summaryTurn: number | null = null,
   liveActivity = "",
-  liveTurn: number | null = null
+  liveTurn: number | null = null,
+  supervisor: SupervisorPayload | null = null
 ): MonitorPayload {
   const elapsedMs = run.elapsedMs ?? elapsedMsSinceRunStart(run, now);
   return {
@@ -58,7 +73,8 @@ export function runToMonitorPayload(
     summary,
     summaryTurn,
     liveActivity,
-    liveTurn
+    liveTurn,
+    supervisor
   };
 }
 
@@ -151,6 +167,21 @@ export function renderMonitorHtml(): string {
       font-size: 13px;
       overflow-wrap: anywhere;
     }
+    .supervisor {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid #2b3038;
+    }
+    .supervisor[hidden] {
+      display: none;
+    }
+    .supervisor-title {
+      margin: 0 0 8px;
+      color: #9fe6c0;
+      font-size: 12px;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+    }
     .summary {
       margin-top: 16px;
       padding-top: 14px;
@@ -231,6 +262,15 @@ export function renderMonitorHtml(): string {
       <dt>Durée</dt><dd id="elapsed">-</dd>
       <dt>Target</dt><dd id="target">-</dd>
     </dl>
+    <section id="supervisorBlock" class="supervisor" hidden>
+      <p class="supervisor-title">Superviseur Codex</p>
+      <dl>
+        <dt>Auto</dt><dd id="automation">-</dd>
+        <dt>Status</dt><dd id="automationStatus">-</dd>
+        <dt>Cycle</dt><dd id="automationSchedule">-</dd>
+        <dt>Thread</dt><dd id="automationThread">-</dd>
+      </dl>
+    </section>
     <section class="summary">
       <p id="summaryTitle" class="summary-title">Résumé</p>
       <p id="summary" class="summary-body">-</p>
@@ -257,6 +297,14 @@ export function renderMonitorHtml(): string {
         document.getElementById('turn').textContent = String(data.turn);
         document.getElementById('elapsed').textContent = data.elapsedHuman;
         document.getElementById('target').textContent = data.target;
+        const supervisorBlock = document.getElementById('supervisorBlock');
+        supervisorBlock.hidden = !data.supervisor;
+        if (data.supervisor) {
+          document.getElementById('automation').textContent = data.supervisor.name + ' (' + data.supervisor.id + ')';
+          document.getElementById('automationStatus').textContent = data.supervisor.status;
+          document.getElementById('automationSchedule').textContent = data.supervisor.schedule;
+          document.getElementById('automationThread').textContent = data.supervisor.targetThreadId;
+        }
         document.getElementById('summaryTitle').textContent = data.summaryTurn ? 'Résumé · turn ' + data.summaryTurn : 'Résumé';
         document.getElementById('summary').textContent = data.summary || 'Aucun résumé disponible pour le moment.';
         const liveBlock = document.getElementById('liveBlock');
@@ -306,8 +354,11 @@ export async function startMonitor(input: StartMonitorInput): Promise<http.Serve
         const run = await resolveMonitorRun(input.stateDir, input.runId);
         const latest = await readLatestSummary(input.stateDir, run.id);
         const live = await readLatestActivity(input.stateDir, run.id);
+        const supervisor = input.automationId ? await readSupervisor(input.automationId, input.automationRoot) : null;
         response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-        response.end(JSON.stringify(runToMonitorPayload(run, new Date(), latest.summary, latest.turn, live.activity, live.turn)));
+        response.end(
+          JSON.stringify(runToMonitorPayload(run, new Date(), latest.summary, latest.turn, live.activity, live.turn, supervisor))
+        );
         return;
       }
 
@@ -454,6 +505,63 @@ function parseJsonSummary(text: string): string | null {
   } catch {
     return null;
   }
+}
+
+async function readSupervisor(automationId: string, automationRoot?: string): Promise<SupervisorPayload | null> {
+  const root = automationRoot ?? path.join(homedir(), ".codex", "automations");
+  const automationPath = path.join(root, automationId, "automation.toml");
+  const raw = await readFile(automationPath, "utf8").catch(() => null);
+  if (!raw) {
+    return {
+      id: automationId,
+      kind: "unknown",
+      name: "Automation introuvable",
+      status: "missing",
+      schedule: "-",
+      targetThreadId: "-",
+      updatedAt: null
+    };
+  }
+
+  const updatedAt = readTomlNumber(raw, "updated_at");
+  return {
+    id: readTomlString(raw, "id") ?? automationId,
+    kind: readTomlString(raw, "kind") ?? "unknown",
+    name: readTomlString(raw, "name") ?? automationId,
+    status: readTomlString(raw, "status") ?? "unknown",
+    schedule: formatSchedule(readTomlString(raw, "rrule") ?? "-"),
+    targetThreadId: readTomlString(raw, "target_thread_id") ?? "-",
+    updatedAt: updatedAt ? new Date(updatedAt).toISOString() : null
+  };
+}
+
+function readTomlString(raw: string, key: string): string | null {
+  const match = new RegExp(`^${key}\\s*=\\s*"((?:\\\\.|[^"\\\\])*)"`, "m").exec(raw);
+  if (!match) {
+    return null;
+  }
+
+  return match[1].replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+}
+
+function readTomlNumber(raw: string, key: string): number | null {
+  const match = new RegExp(`^${key}\\s*=\\s*(\\d+)`, "m").exec(raw);
+  if (!match) {
+    return null;
+  }
+
+  const value = Number.parseInt(match[1], 10);
+  return Number.isFinite(value) ? value : null;
+}
+
+function formatSchedule(rrule: string): string {
+  const interval = /INTERVAL=(\d+)/.exec(rrule)?.[1];
+  const frequency = /FREQ=([A-Z]+)/.exec(rrule)?.[1]?.toLowerCase();
+  if (frequency === "minutely" && interval) {
+    return `toutes les ${interval} min`;
+  }
+
+  return rrule;
 }
 
 function truncate(text: string, maxLength: number): string {

@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -83,6 +83,60 @@ describe("monitor", () => {
 
       const stopRequest = await fetchJsonFile(stopRequestPath(stateDir, run.id));
       expect(stopRequest.requestedAt).toEqual(expect.any(String));
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+  });
+
+  it("includes supervisor automation metadata when requested", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "openclaw-monitor-"));
+    const stateDir = path.join(root, ".openclaw");
+    const automationRoot = path.join(root, "automations");
+    const automationId = "auto-prod-watch";
+    const config = ConfigSchema.parse({});
+    const run = createRunState({ id: "run-monitor-supervisor", target: "/tmp/target", config });
+    await saveRunState(stateDir, run);
+    await mkdir(path.join(automationRoot, automationId), { recursive: true });
+    await writeFile(
+      path.join(automationRoot, automationId, "automation.toml"),
+      [
+        `id = "${automationId}"`,
+        'kind = "heartbeat"',
+        'name = "Production watch"',
+        'status = "ACTIVE"',
+        'rrule = "FREQ=MINUTELY;INTERVAL=15"',
+        'target_thread_id = "thread-123"',
+        "updated_at = 1782833039000"
+      ].join("\n"),
+      "utf8"
+    );
+
+    const server = await startMonitor({
+      stateDir,
+      runId: run.id,
+      host: "127.0.0.1",
+      port: 0,
+      automationId,
+      automationRoot
+    });
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Expected TCP server address");
+      }
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      const payload = await fetchJson(`${baseUrl}/api/run`);
+
+      expect(payload.supervisor).toMatchObject({
+        id: automationId,
+        kind: "heartbeat",
+        name: "Production watch",
+        status: "ACTIVE",
+        schedule: "toutes les 15 min",
+        targetThreadId: "thread-123"
+      });
     } finally {
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
